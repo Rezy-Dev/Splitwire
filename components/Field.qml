@@ -1,5 +1,4 @@
 import QtQuick
-import QtQml
 import QtQuick.Layouts
 import qs.Commons
 import qs.Commons as Commons
@@ -36,13 +35,13 @@ Item {
   opacity: enabled ? 1 : 0.55
   Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
 
-  Binding {
-    target: input
-    property: "text"
-    value: root.value
-    // Programmatic values should render from the first character, not at a
-    // stale caret parked at the end by the previous text.
-    onValueChanged: Qt.callLater(function() { input.cursorPosition = 0 })
+  // Sync the model into the field only when the value really differs. Typing
+  // updates the model from onTextEdited with the same string, so this never
+  // steals the caret and the text cannot come out backwards.
+  onValueChanged: {
+    if (input.text === value) return
+    input.text = value
+    input.cursorPosition = 0
   }
 
   RowLayout {
@@ -66,6 +65,7 @@ Item {
     TextField {
       id: input
       Layout.fillWidth: true
+      activeFocusOnTab: true
       Layout.preferredHeight: Style.spacing.controlHeight
       enabled: root.enabled
       placeholderText: root.placeholder
