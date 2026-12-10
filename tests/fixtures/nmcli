@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Fake nmcli for Splitwire tests. Records every call to $FAKE_LOG."""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+
+
+def out(text):
+    sys.stdout.write(text)
+    sys.exit(0)
+
+
+def die(text):
+    sys.stderr.write(text + "\n")
+    sys.exit(10)
+
+
+def has(*values):
+    return all(value in args for value in values)
+
+
+if "--version" in args:
+    out("nmcli tool, version 1.99.0-test\n")
+
+if args[:2] == ["general", "status"]:
+    out("STATE      CONNECTIVITY\nconnected  full\n")
+
+if args[:2] == ["general", "permissions"]:
+    out(
+        "PERMISSION                                                        VALUE\n"
+        "org.freedesktop.NetworkManager.settings.modify.system             yes\n"
+        "org.freedesktop.NetworkManager.network-control                    yes\n"
+    )
+
+if "-t" in args and "HOSTNAME" in args:
+    out("fakehost\n")
+
+if args[:2] == ["-t", "-f"] and args[2] == "STATE,CONNECTIVITY":
+    out("connected:full\n")
+
+if args[:2] == ["-t", "-f"] and args[2] == "DEVICE,TYPE,STATE,CONNECTION":
+    out("enp7s0:ethernet:disconnected:\nwlp0s20f3:wifi:connected:ew_wl_5\n")
+
+if args[:2] == ["-t", "-f"] and args[2] == "NAME,UUID,TYPE,DEVICE":
+    out(
+        "ew_wl_5:uuid-wifi:802-11-wireless:wlp0s20f3\n"
+        "Wired connection 1:uuid-eth:802-3-ethernet:\n"
+        "tailscale0:uuid-tun:tun:tailscale0\n"
+    )
+
+if args[:2] == ["-m", "multiline"] and "device" in args and "show" in args:
+    out(
+        "GENERAL.HWADDR:                         52:54:00:00:00:01\n"
+        "GENERAL.DRIVER:                         fake\n"
+        "GENERAL.NM-MANAGED:                     yes\n"
+        "IP4.DNS[1]:                             10.10.10.53\n"
+    )
+
+if args[:2] == ["-m", "multiline"] and "connection" in args and "show" in args:
+    name = args[-1]
+    if name.startswith("splitwire/") and os.environ.get("FAKE_EXISTING") != "1":
+        die(f"Error: unknown connection '{name}'.")
+    out(
+        f"connection.id:                          {name}\n"
+        "connection.uuid:                        uuid-managed\n"
+        "connection.interface-name:              enp7s0\n"
+        "connection.autoconnect:                 yes\n"
+        "connection.autoconnect-priority:        0\n"
+        "ipv4.method:                            auto\n"
+        "ipv4.addresses:                         --\n"
+        "ipv4.gateway:                           --\n"
+        "ipv4.never-default:                     no\n"
+        "ipv4.route-metric:                      -1\n"
+        "ipv4.routes:                            --\n"
+        "ipv4.dns:                               --\n"
+        "ipv4.dns-search:                        --\n"
+        "ipv4.ignore-auto-dns:                   no\n"
+        "ipv6.method:                            auto\n"
+        "802-3-ethernet.mtu:                     --\n"
+    )
+
+if args[:2] == ["-g", "connection.uuid"]:
+    out("uuid-managed\n")
+
+if args[:2] == ["connection", "add"]:
+    out("Connection 'splitwire/test' successfully added.\n")
+
+if args[:2] == ["connection", "modify"]:
+    out("Connection successfully modified.\n")
+
+if args[:2] == ["connection", "up"]:
+    out("Connection successfully activated.\n")
+
+if args[:2] == ["connection", "delete"]:
+    out("Connection deleted.\n")
+
+if args[:2] == ["device", "disconnect"]:
+    out("Device disconnected.\n")
+
+die("fake nmcli: unhandled " + " ".join(args))

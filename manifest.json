@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "rezydev.splitwire",
+  "name": "Splitwire",
+  "version": "1.0.0",
+  "author": "Rezy Dev",
+  "license": "MIT",
+  "homepage": "https://github.com/Rezy-Dev/Splitwire",
+  "description": "Dual-network control from the Omarchy bar: Wi-Fi keeps the internet while the ethernet cable carries internal routes, with static, DHCP and isolated modes.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Splitwire",
+    "description": "Configure an ethernet port for field work: split routing, static or DHCP, DNS, and a one-click rollback. Built on NetworkManager profiles so the setup survives replugs and reboots.",
+    "category": "Network",
+    "aliases": [
+      "ethernet",
+      "lan",
+      "static ip",
+      "split routing",
+      "splitwire",
+      "network",
+      "networkmanager",
+      "dns",
+      "subnet",
+      "vapt",
+      "internal"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "interface": "",
+      "labelMode": "none",
+      "defaultMode": "split",
+      "pollSeconds": 8,
+      "prefillRoutes": "10.0.0.0/8, 172.16.0.0/12"
+    },
+    "schema": [
+      {
+        "key": "interface",
+        "type": "string",
+        "label": "Ethernet interface",
+        "defaultValue": "",
+        "description": "Pin the widget to one port, for example enp7s0. Empty follows the first connected ethernet port."
+      },
+      {
+        "key": "labelMode",
+        "type": "enum",
+        "label": "Bar label",
+        "options": [
+          "none",
+          "address",
+          "speed",
+          "mode"
+        ],
+        "defaultValue": "none",
+        "description": "Text shown next to the ethernet glyph."
+      },
+      {
+        "key": "defaultMode",
+        "type": "enum",
+        "label": "Default mode",
+        "options": [
+          "split",
+          "internet",
+          "isolated",
+          "dhcp"
+        ],
+        "defaultValue": "split",
+        "description": "Which mode the form starts in when the port has no Splitwire profile yet."
+      },
+      {
+        "key": "pollSeconds",
+        "type": "integer",
+        "label": "Refresh interval (seconds, 0 = off)",
+        "defaultValue": 8,
+        "min": 0,
+        "max": 120,
+        "step": 1,
+        "description": "How often the bar rereads the link state while the panel is closed. The panel always refreshes when opened."
+      },
+      {
+        "key": "prefillRoutes",
+        "type": "string",
+        "label": "Default internal routes",
+        "defaultValue": "10.0.0.0/8, 172.16.0.0/12",
+        "description": "Prefilled in Split mode for a port without a profile. Leave empty to start with no extra routes."
+      }
+    ]
+  }
+}

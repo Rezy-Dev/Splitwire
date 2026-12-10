@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Fake `ip` for Splitwire tests."""
+import os
+import sys
+
+args = sys.argv[1:]
+
+if args[:3] == ["-4", "route", "show"]:
+    lines = [
+        "default via 192.168.1.254 dev wlp0s20f3 proto dhcp src 192.168.1.160 metric 600",
+        "192.168.1.0/24 dev wlp0s20f3 proto kernel scope link src 192.168.1.160 metric 600",
+    ]
+    if os.environ.get("FAKE_APPLIED") == "1":
+        lines.append("10.0.0.0/8 via 10.10.10.1 dev enp7s0 proto static metric 700")
+        lines.append("10.10.10.0/24 dev enp7s0 proto kernel scope link src 10.10.10.5 metric 700")
+    sys.stdout.write("\n".join(lines) + "\n")
+    sys.exit(0)
+
+if args[:3] == ["-4", "-o", "addr"] and "dev" in args:
+    dev = args[args.index("dev") + 1]
+    if dev == "enp7s0" and os.environ.get("FAKE_ADDRESS"):
+        sys.stdout.write(f"2: enp7s0    inet {os.environ['FAKE_ADDRESS']} brd 10.10.10.255 scope global enp7s0\n")
+    elif dev == "wlp0s20f3":
+        sys.stdout.write("3: wlp0s20f3    inet 192.168.1.160/24 brd 192.168.1.255 scope global wlp0s20f3\n")
+    sys.exit(0)
+
+sys.stderr.write("fake ip: unhandled " + " ".join(args) + "\n")
+sys.exit(1)

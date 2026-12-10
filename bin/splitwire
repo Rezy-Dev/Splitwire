@@ -1,0 +1,1559 @@
+#!/usr/bin/env python3
+"""
+splitwire — dual-network control for NetworkManager.
+
+The engine behind the Splitwire Omarchy shell plugin. It is also a complete
+command line tool on its own.
+
+Design rules
+------------
+* NetworkManager is the single source of truth. Nothing here pokes `ip addr`
+  or `ip route` directly: profiles are created/modified in NM so they survive
+  a reboot, a replug, and a `systemctl restart NetworkManager`.
+* A split profile never owns the default route. That is what lets Wi-Fi keep
+  the internet while the cable carries internal traffic.
+* Every mutation is snapshotted first so `revert` can put the machine back.
+* All machine readable output is JSON on stdout; the shell plugin parses it.
+
+Exit codes: 0 success, 2 validation error, 1 runtime error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+VERSION = "1.0.0"
+PROFILE_PREFIX = "splitwire/"
+MODES = ("internet", "split", "isolated", "dhcp")
+
+STATE_DIR = Path(
+    os.environ.get("SPLITWIRE_STATE_DIR")
+    or (Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "splitwire")
+)
+LOG_FILE = STATE_DIR / "helper.log"
+LAST_FILE = STATE_DIR / "last.json"
+META_FILE = STATE_DIR / "profiles.json"
+
+NMCLI = os.environ.get("SPLITWIRE_NMCLI") or shutil.which("nmcli") or "/usr/bin/nmcli"
+IP = os.environ.get("SPLITWIRE_IP") or shutil.which("ip") or "/usr/bin/ip"
+NO_PROBE = os.environ.get("SPLITWIRE_NO_PROBE") == "1"
+
+
+# --------------------------------------------------------------------------- io
+
+
+def out(obj: dict) -> None:
+    print(json.dumps(obj, separators=(",", ":"), ensure_ascii=False), flush=True)
+
+
+def fail(message: str, code: int = 1) -> int:
+    out({"ok": False, "errors": [message]})
+    return code
+
+
+def log(entry: dict) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"time": int(time.time()), **entry}, ensure_ascii=False) + "\n")
+        if LOG_FILE.stat().st_size > 256 * 1024:
+            keep = LOG_FILE.read_text(encoding="utf-8").splitlines()[-500:]
+            LOG_FILE.write_text("\n".join(keep) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def run(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]} timed out after {timeout:g}s"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def nm(*args: str, timeout: float = 10.0) -> tuple[int, str, str]:
+    return run([NMCLI, *args], timeout=timeout)
+
+
+def split_terse(line: str) -> list[str]:
+    """Split nmcli terse output, honouring the backslash-escaped colon."""
+    parts: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for char in line:
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def unescape_nm(value: str) -> str:
+    return value.replace("\\:", ":").replace("\\\\", "\\")
+
+
+def nm_show(kind: str, name: str, fields: list[str]) -> dict[str, list[str]]:
+    """Read selected properties with `nmcli -m multiline`, grouped by base name."""
+    code, stdout, _ = nm("-m", "multiline", "-f", ",".join(fields), kind, "show", name)
+    if code != 0:
+        return {}
+    result: dict[str, list[str]] = {}
+    for line in stdout.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip().split("[", 1)[0]
+        value = unescape_nm(value.strip())
+        if value in ("", "--"):
+            continue
+        result.setdefault(key, []).append(value)
+    return result
+
+
+def first(values: list[str] | None, fallback: str = "") -> str:
+    return values[0] if values else fallback
+
+
+def read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+# -------------------------------------------------------------------- topology
+
+
+def routes() -> list[dict]:
+    code, stdout, _ = run([IP, "-4", "route", "show"])
+    if code != 0:
+        return []
+    rows: list[dict] = []
+    for line in stdout.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        row: dict = {
+            "dst": tokens[0],
+            "gateway": None,
+            "dev": None,
+            "metric": 0,
+            "proto": None,
+            "scope": None,
+            "src": None,
+        }
+        index = 1
+        while index < len(tokens) - 1:
+            key = tokens[index]
+            value = tokens[index + 1]
+            if key == "via":
+                row["gateway"] = value
+            elif key == "dev":
+                row["dev"] = value
+            elif key == "metric":
+                try:
+                    row["metric"] = int(value)
+                except ValueError:
+                    row["metric"] = 0
+            elif key == "proto":
+                row["proto"] = value
+            elif key == "scope":
+                row["scope"] = value
+            elif key == "src":
+                row["src"] = value
+            index += 2 if key in ("via", "dev", "metric", "proto", "scope", "src", "table") else 1
+        rows.append(row)
+    return rows
+
+
+def primary_default(route_rows: list[dict]) -> dict | None:
+    defaults = [row for row in route_rows if row["dst"] == "default" and row["dev"]]
+    if not defaults:
+        return None
+    return sorted(defaults, key=lambda row: row["metric"] or 0)[0]
+
+
+def ipv4_addresses(dev: str) -> list[str]:
+    code, stdout, _ = run([IP, "-4", "-o", "addr", "show", "dev", dev])
+    if code != 0:
+        return []
+    return re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", stdout)
+
+
+def parse_routes_property(values: list[str]) -> list[str]:
+    """Normalise `ipv4.routes` from nmcli into `cidr nh` strings."""
+    parsed: list[str] = []
+    for value in values:
+        for match in re.finditer(r"\{\s*ip\s*=\s*([^,}]+?)\s*(?:,\s*nh\s*=\s*([^,}]+?)\s*)?\}", value):
+            cidr = match.group(1).strip()
+            nh = (match.group(2) or "").strip()
+            parsed.append(f"{cidr} {nh}".strip())
+        if not parsed and value and not value.startswith("{"):
+            parsed.append(value.strip())
+    return parsed
+
+
+def mode_from_profile(method: str, never_default: bool, routes: list[str]) -> str:
+    if method == "auto":
+        return "dhcp"
+    if never_default:
+        # NetworkManager drops ipv4.gateway when never-default is set, so
+        # routes are the durable sign of a split profile.
+        return "split" if routes else "isolated"
+    return "internet"
+
+
+def load_meta() -> dict:
+    try:
+        data = json.loads(META_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_meta(meta: dict) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = META_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(tmp, META_FILE)
+    except OSError:
+        pass
+
+
+def save_meta(profile_name: str, uuid: str, iface: str, derived: dict) -> None:
+    meta = load_meta()
+    for key in list(meta):
+        if meta[key].get("name") == profile_name and key != uuid:
+            del meta[key]
+    meta[uuid] = {
+        "name": profile_name,
+        "iface": iface,
+        "mode": derived.get("mode", ""),
+        "gateway": derived.get("gateway", ""),
+        "updated": int(time.time()),
+    }
+    write_meta(meta)
+
+
+def set_meta(uuid: str, entry: dict | None) -> None:
+    meta = load_meta()
+    if entry:
+        meta[uuid] = entry
+    else:
+        meta.pop(uuid, None)
+    write_meta(meta)
+
+
+def drop_meta(profile_name: str = "", uuid: str = "") -> None:
+    meta = load_meta()
+    changed = False
+    for key in list(meta):
+        if (uuid and key == uuid) or (profile_name and meta[key].get("name") == profile_name):
+            del meta[key]
+            changed = True
+    if changed:
+        write_meta(meta)
+
+
+def build_profile(name: str, uuid: str, iface: str, props: dict) -> dict:
+    method = first(props.get("ipv4.method"), "auto")
+    never_default = first(props.get("ipv4.never-default"), "no") == "yes"
+    gateway = first(props.get("ipv4.gateway"))
+    route_list = parse_routes_property(props.get("ipv4.routes", []))
+    profile = {
+        "uuid": uuid,
+        "name": name,
+        "iface": iface,
+        "method": method,
+        "mode": mode_from_profile(method, never_default, route_list),
+        "address": first(props.get("ipv4.addresses")),
+        "gateway": gateway,
+        "neverDefault": never_default,
+        "metric": int(first(props.get("ipv4.route-metric"), "-1") or -1),
+        "routes": route_list,
+        "dns": [item for item in first(props.get("ipv4.dns")).split(",") if item.strip()],
+        "dnsSearch": [item for item in first(props.get("ipv4.dns-search")).split(",") if item.strip()],
+        "autoconnect": first(props.get("connection.autoconnect"), "yes") == "yes",
+    }
+    meta = load_meta().get(uuid)
+    if meta:
+        if meta.get("mode"):
+            profile["mode"] = meta["mode"]
+        if meta.get("gateway"):
+            profile["gateway"] = meta["gateway"]
+    profile["intendedGateway"] = profile["gateway"]
+    return profile
+
+
+def interfaces() -> list[dict]:
+    code, stdout, _ = nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
+    if code != 0:
+        return []
+    route_rows = routes()
+    defaults = [row for row in route_rows if row["dst"] == "default"]
+    result: list[dict] = []
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 3 or parts[1] != "ethernet":
+            continue
+        name = parts[0]
+        if name.startswith(("veth", "docker", "virbr", "br-", "vnet", "tap", "tun")):
+            continue
+        state = parts[2]
+        connection = parts[3] if len(parts) > 3 else ""
+        sysdir = Path("/sys/class/net") / name
+        carrier = None
+        carrier_file = sysdir / "carrier"
+        if carrier_file.exists():
+            carrier = read_int(carrier_file) == 1
+        speed = read_int(sysdir / "speed")
+        if speed is not None and speed <= 0:
+            speed = None
+        addresses = ipv4_addresses(name)
+        general = nm_show("device", name, ["GENERAL.HWADDR", "GENERAL.DRIVER", "GENERAL.NM-MANAGED", "GENERAL.IP4-CONNECTIVITY", "IP4.DNS"])
+        gateways = sorted(
+            {
+                row["gateway"]
+                for row in defaults
+                if row["dev"] == name and row["gateway"]
+            }
+        )
+        profile = None
+        if connection:
+            props = nm_show(
+                "connection",
+                connection,
+                [
+                    "connection.uuid",
+                    "connection.interface-name",
+                    "ipv4.method",
+                    "ipv4.addresses",
+                    "ipv4.gateway",
+                    "ipv4.never-default",
+                    "ipv4.route-metric",
+                    "ipv4.routes",
+                    "ipv4.dns",
+                    "ipv4.dns-search",
+                    "connection.autoconnect",
+                ],
+            )
+            if props:
+                profile = build_profile(connection, first(props.get("connection.uuid")), name, props)
+        managed = first(general.get("GENERAL.NM-MANAGED"), "yes") != "no"
+        result.append(
+            {
+                "name": name,
+                "type": "ethernet",
+                "state": state,
+                "connected": state == "connected",
+                "carrier": carrier,
+                "physical": (sysdir / "device").exists(),
+                "mac": first(general.get("GENERAL.HWADDR")),
+                "driver": first(general.get("GENERAL.DRIVER")),
+                "mtu": read_int(sysdir / "mtu"),
+                "speed": speed,
+                "ipv4": addresses,
+                "gateways": gateways,
+                "connection": connection,
+                "managed": managed,
+                "managedByNm": managed,
+                "profile": profile,
+                "mode": profile["mode"] if profile else None,
+                "dns": profile["dns"] if profile else [item for item in general.get("IP4.DNS", []) if item],
+            }
+        )
+    result.sort(key=lambda item: (not item["connected"], not item["carrier"], item["name"]))
+    return result
+
+
+def profiles() -> list[dict]:
+    code, stdout, _ = nm("-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show")
+    if code != 0:
+        return []
+    managed: list[dict] = []
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 3:
+            continue
+        name = parts[0]
+        if not name.startswith(PROFILE_PREFIX):
+            continue
+        if parts[2] not in ("802-3-ethernet", "ethernet"):
+            continue
+        props = nm_show(
+            "connection",
+            name,
+            [
+                "connection.interface-name",
+                "ipv4.method",
+                "ipv4.addresses",
+                "ipv4.gateway",
+                "ipv4.never-default",
+                "ipv4.route-metric",
+                "ipv4.routes",
+                "ipv4.dns",
+                "ipv4.dns-search",
+                "connection.autoconnect",
+            ],
+        )
+        entry = build_profile(name, parts[1], first(props.get("connection.interface-name")), props)
+        entry["active"] = parts[3] != ""
+        managed.append(entry)
+    return managed
+
+
+# ----------------------------------------------------------------------- probes
+
+
+def tcp_probe(host: str, port: int = 443, timeout: float = 1.6) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ping_probe(host: str, timeout: float = 1.2) -> bool | None:
+    ping = shutil.which("ping")
+    if not ping:
+        return None
+    code, _, _ = run([ping, "-c", "1", "-n", "-W", str(max(1, int(timeout))), host], timeout=timeout + 1)
+    return code == 0
+
+
+def dns_probe(timeout: float = 2.0) -> bool | None:
+    result: dict[str, bool] = {}
+
+    def resolve() -> None:
+        try:
+            socket.getaddrinfo("one.one.one.one", 443)
+            result["ok"] = True
+        except OSError:
+            result["ok"] = False
+
+    worker = threading.Thread(target=resolve, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return result.get("ok")
+
+
+def probes(derived: dict | None = None) -> dict:
+    if NO_PROBE:
+        return {"internet": None, "dns": None, "gateway": None}
+    default = primary_default(routes())
+    gateway = None
+    if derived and derived.get("gateway"):
+        gateway = derived["gateway"]
+    elif default:
+        gateway = default["gateway"]
+    return {
+        "internet": tcp_probe("1.1.1.1"),
+        "dns": dns_probe(),
+        "gateway": ping_probe(gateway) if gateway else None,
+    }
+
+
+# --------------------------------------------------------------------- snapshot
+
+
+def snapshot(light: bool = False) -> dict:
+    route_rows = routes()
+    default = primary_default(route_rows)
+    devices = interfaces()
+    name_ok, name_out, _ = nm("-t", "-f", "HOSTNAME", "general")
+    _, version_out, _ = nm("--version")
+    version_match = re.search(r"version\s+(\S+)", version_out or "")
+    state_code, state_out, _ = nm("-t", "-f", "STATE,CONNECTIVITY", "general", "status")
+    state_parts = split_terse(state_out.strip()) if state_code == 0 else []
+    servers = sorted({server for device in devices for server in device.get("dns", [])})
+    # The ethernet devices are the only ones in `devices`, but the routing
+    # section wants to show the DNS the whole machine actually uses, Wi-Fi
+    # included. Ask NetworkManager for every device once.
+    dns_code, dns_out, _ = nm("-m", "multiline", "-f", "IP4.DNS", "device", "show")
+    if dns_code == 0:
+        for line in dns_out.splitlines():
+            if line.startswith("IP4.DNS") and ":" in line:
+                value = unescape_nm(line.split(":", 1)[1].strip())
+                if value and value != "--" and value not in servers:
+                    servers.append(value)
+    # The systemd-resolved stub is not a real upstream; hide it when we know one.
+    if len(servers) > 1 and "127.0.0.53" in servers:
+        servers.remove("127.0.0.53")
+    if not servers:
+        try:
+            for line in Path("/etc/resolv.conf").read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    servers.append(parts[1])
+        except OSError:
+            pass
+    rollback: dict = {"available": False}
+    if LAST_FILE.exists():
+        try:
+            last = json.loads(LAST_FILE.read_text(encoding="utf-8"))
+            rollback = {
+                "available": True,
+                "profile": last.get("profile"),
+                "iface": last.get("iface"),
+                "time": last.get("time"),
+            }
+        except (OSError, ValueError):
+            rollback = {"available": True}
+    return {
+        "ok": state_code == 0,
+        "version": VERSION,
+        "generated": int(time.time()),
+        "host": name_out.strip() if name_ok == 0 else socket.gethostname(),
+        "manager": {
+            "version": version_match.group(1) if version_match else "",
+            "state": state_parts[0] if state_parts else "",
+            "connectivity": state_parts[1] if len(state_parts) > 1 else "",
+            "running": state_code == 0 and (state_parts[0] if state_parts else "") == "connected",
+        },
+        "interfaces": devices,
+        "profiles": profiles(),
+        "routes": route_rows,
+        "default": default,
+        "dns": {"servers": servers},
+        "rollback": rollback,
+        "reach": {"internet": None, "dns": None, "gateway": None} if light else probes(),
+    }
+
+
+# ------------------------------------------------------------------ validation
+
+
+def infer_prefix(ip: ipaddress.IPv4Address, gateway: ipaddress.IPv4Address | None) -> int:
+    """Pick the prefix a human almost certainly means.
+
+    A gateway is nearly always inside the same subnet as the host, so the first
+    octet where the two differ tells us how wide the netmask is: .12 vs .1 is a
+    /24, 10.20.x vs 10.10.x is a /16, and only the first octet matching is a /8.
+    """
+    if ip.is_link_local:
+        return 16
+    if ip.is_loopback:
+        return 8
+    if gateway is not None and gateway.version == 4:
+        same = 0
+        for left, right in zip(ip.packed, gateway.packed):
+            if left == right:
+                same += 1
+            else:
+                break
+        return {1: 8, 2: 16, 3: 24, 4: 32}.get(same, 24)
+    return 24
+
+
+def split_list(raw: str) -> list[str]:
+    return [item for item in re.split(r"[,\s]+", (raw or "").strip()) if item]
+
+
+def parse_route_tokens(raw: str) -> list[tuple[str, str | None]]:
+    parsed: list[tuple[str, str | None]] = []
+    for token in re.split(r"[,\n;]+", raw or ""):
+        token = token.strip()
+        if not token:
+            continue
+        parts = token.split()
+        if len(parts) >= 3 and parts[1].lower() == "via":
+            parsed.append((parts[0], parts[2]))
+        elif len(parts) == 2:
+            parsed.append((parts[0], parts[1]))
+        else:
+            parsed.append((parts[0], None))
+    return parsed
+
+
+def derive_profile_name(label: str, iface: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (label or "").strip()).strip("-._")[:40]
+    if not clean:
+        clean = iface or "ethernet"
+    if clean.startswith(PROFILE_PREFIX):
+        return clean
+    return PROFILE_PREFIX + clean
+
+
+def validate_spec(spec: dict, snap: dict) -> dict:
+    errors: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+
+    mode = spec.get("mode") or "split"
+    if mode not in MODES:
+        errors.append(f"Unknown mode '{mode}'. Use one of: {', '.join(MODES)}.")
+
+    device_map = {device["name"]: device for device in snap.get("interfaces", [])}
+    iface = spec.get("iface") or (snap["interfaces"][0]["name"] if snap.get("interfaces") else "")
+    device = device_map.get(iface)
+    if not iface:
+        errors.append("No ethernet interface was found on this machine.")
+    elif not device:
+        errors.append(f"{iface} is not an ethernet interface managed by NetworkManager.")
+    elif not device.get("managed", True):
+        errors.append(f"{iface} is unmanaged by NetworkManager; Splitwire cannot configure it.")
+
+    ip = None
+    prefix = None
+    address_raw = (spec.get("address") or "").strip()
+    if mode in ("internet", "split", "isolated"):
+        if not address_raw:
+            errors.append("An IPv4 address is required for this mode.")
+        else:
+            try:
+                if "/" in address_raw:
+                    interface = ipaddress.ip_interface(address_raw)
+                    ip = interface.ip
+                    prefix = interface.network.prefixlen
+                else:
+                    ip = ipaddress.ip_address(address_raw)
+            except ValueError:
+                errors.append(f"'{address_raw}' is not a valid IPv4 address.")
+    if ip is not None and ip.version != 4:
+        errors.append("Splitwire configures IPv4 addresses only.")
+        ip = None
+
+    gateway = None
+    gateway_raw = (spec.get("gateway") or "").strip()
+    if mode in ("internet", "split"):
+        if not gateway_raw:
+            errors.append("A gateway is required for this mode.")
+        else:
+            try:
+                gateway = ipaddress.ip_address(gateway_raw)
+                if gateway.version != 4:
+                    errors.append("The gateway must be an IPv4 address.")
+                    gateway = None
+            except ValueError:
+                errors.append(f"'{gateway_raw}' is not a valid IPv4 gateway.")
+    elif mode == "isolated":
+        if gateway_raw:
+            notes.append("Isolated mode has no default gateway; the gateway was cleared.")
+    elif mode == "dhcp":
+        if address_raw or gateway_raw:
+            notes.append("DHCP assigns the address and gateway; manual values were ignored.")
+
+    chosen_prefix = spec.get("prefix")
+    if ip is not None and prefix is None:
+        if chosen_prefix not in (None, "", "auto"):
+            try:
+                prefix = int(chosen_prefix)
+            except (TypeError, ValueError):
+                errors.append(f"'{chosen_prefix}' is not a valid prefix length.")
+                prefix = None
+        else:
+            prefix = infer_prefix(ip, gateway)
+            notes.append(f"No prefix given, inferred /{prefix} from the address and gateway.")
+    if prefix is not None and not 1 <= prefix <= 32:
+        errors.append("The subnet prefix must be between /1 and /32.")
+        prefix = None
+
+    network = None
+    if ip is not None and prefix is not None:
+        network = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
+        if prefix <= 30:
+            reserved = {network.network_address, network.broadcast_address}
+            if ip in reserved:
+                role = "network" if ip == network.network_address else "broadcast"
+                errors.append(
+                    f"{ip} is the {role} address of {network}; pick a usable host address "
+                    f"({network.network_address + 1} – {network.broadcast_address - 1})."
+                )
+        if gateway is not None:
+            if gateway == ip:
+                errors.append("The gateway cannot be the same address as the interface.")
+            elif prefix <= 30 and gateway not in network:
+                errors.append(f"Gateway {gateway} is outside {network}. Change the prefix or the gateway.")
+            elif prefix == 31 and gateway not in (network.network_address, network.broadcast_address):
+                warnings.append(f"For {network} (/31) the gateway is normally the other address in the pair.")
+            elif prefix <= 30 and gateway in (network.network_address, network.broadcast_address):
+                errors.append(f"Gateway {gateway} is the network or broadcast address of {network}.")
+
+    route_entries: list[tuple[ipaddress.IPv4Network, str]] = []
+    seen_routes: set[str] = set()
+    for cidr_raw, next_hop_raw in parse_route_tokens(spec.get("routes") or ""):
+        try:
+            route_net = ipaddress.ip_network(cidr_raw, strict=False)
+        except ValueError:
+            errors.append(f"'{cidr_raw}' is not a valid route network (use CIDR, e.g. 10.0.0.0/8).")
+            continue
+        if route_net.version != 4:
+            errors.append(f"{cidr_raw} is not an IPv4 route.")
+            continue
+        if route_net.prefixlen == 0:
+            errors.append("0.0.0.0/0 is the default route; use Internet mode instead of a route.")
+            continue
+        if str(route_net) != cidr_raw.split("/")[0] + "/" + str(route_net.prefixlen):
+            notes.append(f"Route {cidr_raw} was normalised to {route_net}.")
+        next_hop = next_hop_raw or (str(gateway) if gateway else "")
+        if not next_hop:
+            errors.append(f"Route {route_net} needs a next hop (no gateway is set).")
+            continue
+        try:
+            next_hop_ip = ipaddress.ip_address(next_hop)
+        except ValueError:
+            errors.append(f"Route {route_net} has an invalid next hop '{next_hop}'.")
+            continue
+        if network is not None and route_net == network:
+            notes.append(f"Route {route_net} is the connected subnet and is already implicit.")
+            continue
+        if str(route_net) in seen_routes:
+            continue
+        seen_routes.add(str(route_net))
+        route_entries.append((route_net, str(next_hop_ip)))
+        if network is not None and prefix is not None and prefix <= 30 and next_hop_ip not in network:
+            warnings.append(
+                f"Route {route_net} uses next hop {next_hop_ip}, which is outside {network}. "
+                "It is only reachable if another on-link route covers it."
+            )
+
+    dns_servers: list[str] = []
+    for server in split_list(spec.get("dns") or ""):
+        try:
+            parsed = ipaddress.ip_address(server)
+            dns_servers.append(str(parsed))
+        except ValueError:
+            errors.append(f"'{server}' is not a valid DNS server address.")
+
+    dns_search: list[str] = []
+    for domain in split_list(spec.get("dns_search") or ""):
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{1,253}", domain) or domain.startswith("."):
+            errors.append(f"'{domain}' is not a valid DNS search domain.")
+        else:
+            dns_search.append(domain)
+
+    if mode == "split" and dns_servers and not dns_search:
+        warnings.append(
+            "Internal DNS is set without a search domain. systemd-resolved will not send "
+            "plain queries to a link without the default route; add e.g. corp.local."
+        )
+    if mode == "dhcp" and spec.get("ignore_auto_dns") and not dns_servers:
+        warnings.append("Ignore automatic DNS is on but no manual DNS server was given; name resolution may break.")
+
+    never_default = mode in ("split", "isolated") or (mode == "dhcp" and bool(spec.get("no_default")))
+    method = "auto" if mode == "dhcp" else "manual"
+    default_metric = 100 if mode in ("internet", "dhcp") else 700
+    try:
+        metric = int(spec.get("metric") if spec.get("metric") is not None else default_metric)
+    except (TypeError, ValueError):
+        metric = default_metric
+    if metric < 0:
+        metric = default_metric
+
+    ipv6 = spec.get("ipv6") or "auto"
+    if ipv6 not in ("auto", "ignore", "disabled"):
+        ipv6 = "auto"
+    mtu = spec.get("mtu")
+    if mtu not in (None, "", 0, "0"):
+        try:
+            mtu = int(mtu)
+            if not 576 <= mtu <= 9000:
+                warnings.append("MTU outside 576–9000 is unusual; check it.")
+        except (TypeError, ValueError):
+            errors.append("MTU must be a number.")
+            mtu = None
+
+    profile_name = derive_profile_name(spec.get("name") or "", iface)
+    existing = next((item for item in snap.get("profiles", []) if item["name"] == profile_name), None)
+    if existing and existing.get("iface") and existing["iface"] != iface:
+        errors.append(f"Profile {profile_name} already targets {existing['iface']}; choose another name.")
+
+    if device:
+        if device.get("carrier") is False:
+            warnings.append("The cable looks unplugged. The profile is saved and activates when the link comes up.")
+        active = device.get("connection") or ""
+        if active and active != profile_name and active.startswith(PROFILE_PREFIX):
+            notes.append(f"Active profile {active} will be replaced on {iface}.")
+        elif active and not active.startswith(PROFILE_PREFIX):
+            notes.append(f"Active connection '{active}' will be replaced on {iface}.")
+
+    current_default = snap.get("default") or {}
+    if mode == "internet":
+        if current_default.get("dev") and current_default.get("dev") != iface:
+            warnings.append(
+                f"The default route will move from {current_default['dev']} to {iface} ({gateway}). "
+                "Internet reachability will follow the cable."
+            )
+    if mode in ("split", "isolated"):
+        if current_default.get("dev") == iface:
+            warnings.append(
+                f"{iface} currently owns the default route; this mode removes it, so internet "
+                "must come from another interface (Wi-Fi)."
+            )
+        elif not current_default.get("dev"):
+            warnings.append("No other default route exists; internet will be unreachable in this mode.")
+        if current_default.get("dev") and current_default.get("dev") != iface:
+            other_dev = current_default["dev"]
+            for row in snap.get("routes", []):
+                if row.get("dev") == other_dev and row.get("dst") != "default" and row.get("scope") == "link":
+                    try:
+                        other_subnet = ipaddress.ip_network(row["dst"], strict=False)
+                    except ValueError:
+                        continue
+                    for route_net, _ in route_entries:
+                        if route_net.overlaps(other_subnet) and route_net != other_subnet:
+                            warnings.append(
+                                f"Route {route_net} overlaps {other_dev}'s subnet {other_subnet}; "
+                                "traffic to that range may stop using the internet link."
+                            )
+
+    network_label = ""
+    usable_first = ""
+    usable_last = ""
+    broadcast = ""
+    if network is not None:
+        network_label = str(network)
+        broadcast = str(network.broadcast_address) if prefix is not None and prefix <= 30 else ""
+        if prefix is not None and prefix <= 30:
+            usable_first = str(network.network_address + 1)
+            usable_last = str(network.broadcast_address - 1)
+
+    derived = {
+        "iface": iface,
+        "mode": mode,
+        "method": method,
+        "profile": profile_name,
+        "ip": str(ip) if ip is not None else "",
+        "prefix": prefix,
+        "address": f"{ip}/{prefix}" if ip is not None and prefix is not None else "",
+        "network": network_label,
+        "broadcast": broadcast,
+        "usableFirst": usable_first,
+        "usableLast": usable_last,
+        "gateway": str(gateway) if gateway is not None else "",
+        "routes": [f"{route_net} {next_hop}" for route_net, next_hop in route_entries],
+        "dns": dns_servers,
+        "dnsSearch": dns_search,
+        "neverDefault": never_default,
+        "metric": metric,
+        "autoconnect": bool(spec.get("autoconnect", True)),
+        "activate": bool(spec.get("activate", True)),
+        "ipv6": ipv6,
+        "mtu": mtu or None,
+        "ignoreAutoDns": bool(spec.get("ignore_auto_dns", False)),
+        "existing": bool(existing),
+        "pending": bool(device and device.get("carrier") is False),
+    }
+
+    plan = build_plan(derived)
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "notes": notes,
+        "derived": derived,
+        "plan": plan,
+    }
+
+
+def build_plan(derived: dict) -> list[dict]:
+    steps: list[dict] = [
+        {"action": "snapshot", "title": "Snapshot current network", "detail": "Rollback point saved before any change"},
+        {
+            "action": "profile",
+            "title": ("Update " if derived["existing"] else "Create ") + derived["profile"],
+            "detail": f"{derived['method']} on {derived['iface']}"
+            + (f" · {derived['address']}" if derived["address"] else ""),
+        },
+    ]
+    if derived["neverDefault"]:
+        steps.append(
+            {"action": "route", "title": "Keep Wi-Fi as the default route", "detail": "Profile never claims 0.0.0.0/0"}
+        )
+    if derived["routes"]:
+        steps.append(
+            {
+                "action": "routes",
+                "title": f"Add {len(derived['routes'])} internal route{'s' if len(derived['routes']) != 1 else ''}",
+                "detail": ", ".join(route.split()[0] for route in derived["routes"]),
+            }
+        )
+    if derived["dns"]:
+        steps.append(
+            {
+                "action": "dns",
+                "title": "Configure DNS",
+                "detail": ", ".join(derived["dns"])
+                + (f" · {' '.join(derived['dnsSearch'])}" if derived["dnsSearch"] else ""),
+            }
+        )
+    if derived["activate"]:
+        steps.append(
+            {"action": "activate", "title": "Activate on " + derived["iface"], "detail": "Bring the profile up"}
+        )
+    steps.append({"action": "verify", "title": "Verify addresses and routing", "detail": "Read the live kernel state"})
+    return steps
+
+
+# ---------------------------------------------------------------------- apply
+
+
+SETTING_FIELDS = [
+    "connection.autoconnect",
+    "connection.autoconnect-priority",
+    "ipv4.method",
+    "ipv4.addresses",
+    "ipv4.gateway",
+    "ipv4.never-default",
+    "ipv4.route-metric",
+    "ipv4.routes",
+    "ipv4.dns",
+    "ipv4.dns-search",
+    "ipv4.ignore-auto-dns",
+    "ipv6.method",
+    "802-3-ethernet.mtu",
+]
+
+
+def capture_profile(name: str) -> dict | None:
+    props = nm_show("connection", name, SETTING_FIELDS)
+    if not props:
+        return None
+    return props
+
+
+def save_last(iface: str, profile_name: str, created: bool, snap: dict, spec: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    device = next((item for item in snap.get("interfaces", []) if item["name"] == iface), None)
+    uuid = ""
+    previous_meta = None
+    if not created:
+        code, uuid_out, _ = nm("-g", "connection.uuid", "connection", "show", profile_name)
+        if code == 0 and uuid_out.strip():
+            uuid = uuid_out.strip()
+            previous_meta = load_meta().get(uuid)
+    state = {
+        "version": VERSION,
+        "time": int(time.time()),
+        "iface": iface,
+        "profile": profile_name,
+        "uuid": uuid,
+        "created": created,
+        "previousActive": (device or {}).get("connection") or None,
+        "previousProfile": None if created else capture_profile(profile_name),
+        "previousMeta": previous_meta,
+        "previousDefault": snap.get("default"),
+        "spec": spec,
+    }
+    tmp = LAST_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, LAST_FILE)
+
+
+def emit_step(index: int, step: dict, status: str, detail: str | None = None, progress: bool = False) -> None:
+    if not progress:
+        return
+    payload = {"event": "step", "index": index, "status": status, **step}
+    if detail:
+        payload["detail"] = detail
+    out(payload)
+
+
+def set_settings(profile_name: str, settings: list[tuple[str, str]]) -> tuple[bool, str]:
+    args: list[str] = ["connection", "modify", profile_name]
+    for key, value in settings:
+        args.extend([key, value])
+    code, _, err = nm(*args, timeout=20)
+    return code == 0, err
+
+
+def apply_spec(spec: dict, progress: bool = False) -> dict:
+    snap = snapshot(light=True)
+    result = validate_spec(spec, snap)
+    if not result["ok"]:
+        return {**result, "applied": False}
+    derived = result["derived"]
+    steps: dict[int, dict] = {}
+
+    def step(index: int, step_def: dict, status: str, detail: str | None = None) -> None:
+        record = {"title": step_def["title"], "action": step_def.get("action", ""), "status": status}
+        if detail:
+            record["detail"] = detail
+        steps[index] = record
+        emit_step(index, step_def, status, detail, progress)
+
+    def ordered_steps() -> list[dict]:
+        return [steps[key] for key in sorted(steps)]
+
+    plan = result["plan"]
+    iface = derived["iface"]
+    profile_name = derived["profile"]
+    existing = derived["existing"]
+
+    # 0. rollback point -------------------------------------------------------
+    step(0, plan[0], "running")
+    try:
+        save_last(iface, profile_name, not existing, snap, spec)
+        step(0, plan[0], "ok", "Saved to " + str(LAST_FILE))
+    except OSError as exc:
+        step(0, plan[0], "error", str(exc))
+        return {**result, "ok": False, "errors": [f"Could not save rollback point: {exc}"], "steps": ordered_steps()}
+
+    # 1. profile -------------------------------------------------------------
+    step(1, plan[1], "running")
+    if not existing:
+        code, _, err = nm(
+            "connection", "add", "type", "ethernet", "ifname", iface,
+            "con-name", profile_name, timeout=20,
+        )
+        if code != 0:
+            step(1, plan[1], "error", err)
+            return {**result, "ok": False, "errors": [err or "Could not create the profile."], "steps": ordered_steps()}
+
+    settings: list[tuple[str, str]] = [
+        ("connection.autoconnect", "yes" if derived["autoconnect"] else "no"),
+        ("connection.autoconnect-priority", "50"),
+        ("ipv4.method", derived["method"]),
+        ("ipv4.route-metric", str(derived["metric"])),
+        ("ipv4.dns", ",".join(derived["dns"])),
+        ("ipv4.dns-search", ",".join(derived["dnsSearch"])),
+        ("ipv4.ignore-auto-dns", "yes" if derived["ignoreAutoDns"] else "no"),
+        ("ipv6.method", derived["ipv6"]),
+    ]
+    if derived["method"] == "manual":
+        settings.append(("ipv4.addresses", derived["address"]))
+        # never-default and a gateway are contradictory in NetworkManager:
+        # writing a gateway clears never-default, and never-default drops the
+        # gateway. Split mode needs the gateway only to build its routes, so
+        # it is stored here, not in the profile.
+        settings.append(("ipv4.gateway", derived["gateway"] if derived["mode"] == "internet" else ""))
+    else:
+        settings.append(("ipv4.addresses", ""))
+        settings.append(("ipv4.gateway", ""))
+    if derived["mtu"]:
+        settings.append(("802-3-ethernet.mtu", str(derived["mtu"])))
+    # nmcli clears never-default when a gateway is written, so it must come last.
+    settings.append(("ipv4.never-default", "yes" if derived["neverDefault"] else "no"))
+
+    ok, err = set_settings(profile_name, settings)
+    if not ok:
+        step(1, plan[1], "error", err)
+        return {**result, "ok": False, "errors": [err or "Could not write the profile."], "steps": ordered_steps()}
+
+    # routes are a list property: clear, then append one at a time
+    code, _, err = nm("connection", "modify", profile_name, "ipv4.routes", "", timeout=20)
+    if code != 0:
+        step(1, plan[1], "error", err)
+        return {**result, "ok": False, "errors": [err], "steps": ordered_steps()}
+    for route in derived["routes"]:
+        code, _, err = nm("connection", "modify", profile_name, "+ipv4.routes", route, timeout=20)
+        if code != 0:
+            step(1, plan[1], "error", err)
+            return {**result, "ok": False, "errors": [f"Route {route}: {err}"], "steps": ordered_steps()}
+    code, uuid_out, _ = nm("-g", "connection.uuid", "connection", "show", profile_name)
+    if code == 0 and uuid_out.strip():
+        save_meta(profile_name, uuid_out.strip(), iface, derived)
+    step(1, plan[1], "ok", "Profile written")
+
+    # retire other splitwire profiles on the same port so a replug is deterministic
+    retired = []
+    for other in snap.get("profiles", []):
+        if other["name"] != profile_name and other.get("iface") == iface and other.get("autoconnect"):
+            code, _, _ = nm("connection", "modify", other["name"], "connection.autoconnect", "no", timeout=10)
+            if code == 0:
+                retired.append(other["name"])
+    if retired:
+        step(
+            2,
+            {
+                "title": "Retire previous Splitwire profiles",
+                "action": "retire",
+                "detail": ", ".join(retired) + " will no longer auto-connect",
+            },
+            "ok",
+            ", ".join(retired) + " will no longer auto-connect",
+        )
+
+    # 2. extra plan rows (route/dns) ----------------------------------------
+    offset = 3 if retired else 2
+    for entry in plan[2:]:
+        if entry["action"] in ("route", "routes", "dns"):
+            detail = entry["detail"]
+            if entry["action"] == "route":
+                detail = "ipv4.never-default=yes"
+            elif entry["action"] == "routes":
+                detail = ", ".join(derived["routes"])
+            elif entry["action"] == "dns":
+                detail = ", ".join(derived["dns"]) or "cleared"
+            step(offset, entry, "ok", detail)
+            offset += 1
+    activate_index = offset
+    verify_index = activate_index + 1
+
+    # 3. activate ------------------------------------------------------------
+    pending = False
+    activate_plan = next((item for item in plan if item["action"] == "activate"), None)
+    if derived["activate"]:
+        step(activate_index, activate_plan or plan[-2], "running")
+        code, _, err = nm("connection", "up", profile_name, timeout=45)
+        if code != 0:
+            if re.search(r"not available|no carrier|unavailable|not compatible", err, re.I):
+                pending = True
+                step(activate_index, activate_plan or plan[-2], "warn", "Cable unplugged; profile will activate when the link comes up")
+            elif re.search(r"not authorized|not permitted|permission", err, re.I):
+                step(activate_index, activate_plan or plan[-2], "error", err)
+                return {
+                    **result,
+                    "ok": False,
+                    "errors": [
+                        "NetworkManager refused the change (not authorized). "
+                        "Add your user to the wheel group or run the tool with sudo."
+                    ],
+                    "steps": ordered_steps(),
+                }
+            else:
+                step(activate_index, activate_plan or plan[-2], "error", err)
+                return {**result, "ok": False, "errors": [err or "Activation failed."], "steps": ordered_steps()}
+        else:
+            step(activate_index, activate_plan or plan[-2], "ok", "Connection is up")
+    else:
+        step(activate_index, activate_plan or plan[-2], "ok", "Saved without activating")
+
+    # 4. verify --------------------------------------------------------------
+    step(verify_index, plan[-1], "running")
+    verify = verify_state(derived, snap, pending)
+    if verify.get("address") and verify.get("neverDefaultOk", True):
+        step(verify_index, plan[-1], "ok", verify_summary(verify))
+    elif not verify.get("neverDefaultOk", True):
+        step(
+            verify_index,
+            plan[-1],
+            "warn",
+            f"{iface} still owns the default route; never-default did not stick",
+        )
+    else:
+        step(verify_index, plan[-1], "warn", "Address not visible yet; NetworkManager may still be applying")
+
+    log({"action": "apply", "spec": spec, "derived": derived, "ok": True, "verify": verify})
+
+    return {
+        "ok": True,
+        "applied": True,
+        "pending": pending,
+        "errors": [],
+        "warnings": result["warnings"],
+        "notes": result["notes"],
+        "derived": derived,
+        "steps": ordered_steps(),
+        "verify": verify,
+        "profile": derived["profile"],
+    }
+
+
+def verify_summary(verify: dict) -> str:
+    parts = [f"default route: {verify.get('default') or 'none'}"]
+    if not verify.get("neverDefaultOk", True):
+        parts.append("default route still on the cable")
+    if verify.get("gateway") is True:
+        parts.append("gateway reachable")
+    elif verify.get("gateway") is False:
+        parts.append("gateway unreachable")
+    if verify.get("internet") is True:
+        parts.append("internet OK")
+    elif verify.get("internet") is False:
+        parts.append("internet unreachable")
+    if verify.get("dns") is True:
+        parts.append("DNS OK")
+    elif verify.get("dns") is False:
+        parts.append("DNS failing")
+    return " · ".join(parts)
+
+
+def verify_state(derived: dict, snap: dict, pending: bool = False) -> dict:
+    iface = derived["iface"]
+    expected = derived["address"]
+    deadline = time.time() + (0 if pending else 6)
+    addresses: list[str] = []
+    while True:
+        addresses = ipv4_addresses(iface)
+        if expected and expected in addresses:
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(0.35)
+
+    route_rows = routes()
+    default = primary_default(route_rows)
+    verify = {
+        "address": bool(expected and expected in addresses),
+        "addresses": addresses,
+        "default": (default or {}).get("dev") or "",
+        "defaultGateway": (default or {}).get("gateway") or "",
+        "neverDefaultOk": ((default or {}).get("dev") or "") != iface if derived["neverDefault"] else True,
+        "pending": pending,
+        "routes": [],
+        "gateway": None,
+        "internet": None,
+        "dns": None,
+    }
+    configured = {route.split()[0] for route in derived["routes"]}
+    for cidr in configured:
+        present = any(row.get("dst") == cidr and row.get("dev") == iface for row in route_rows)
+        verify["routes"].append({"cidr": cidr, "present": present})
+
+    if not NO_PROBE and not pending:
+        if derived["gateway"]:
+            verify["gateway"] = ping_probe(derived["gateway"])
+        verify["internet"] = tcp_probe("1.1.1.1")
+        if derived["dns"]:
+            verify["dns"] = dns_probe()
+    return verify
+
+
+# --------------------------------------------------------------------- revert
+
+
+def cmd_revert(args) -> int:
+    if not LAST_FILE.exists():
+        return fail("There is no saved configuration to restore.")
+    try:
+        state = json.loads(LAST_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return fail(f"Could not read the rollback point: {exc}")
+
+    iface = args.iface or state.get("iface") or ""
+    profile_name = state.get("profile") or ""
+    steps: dict[int, dict] = {}
+
+    def step(title: str, status: str, detail: str = "") -> None:
+        if status == "running":
+            key = len(steps)
+            steps[key] = {"title": title, "status": status, "detail": detail}
+        else:
+            last = max(steps) if steps else -1
+            if last >= 0 and steps[last]["title"] == title and steps[last]["status"] == "running":
+                key = last
+                steps[key].update({"status": status, "detail": detail})
+            else:
+                key = len(steps)
+                steps[key] = {"title": title, "status": status, "detail": detail}
+        if args.progress:
+            out({"event": "step", "index": key, "status": status, "title": title, "detail": detail})
+
+    def ordered_steps() -> list[dict]:
+        return [steps[key] for key in sorted(steps)]
+
+    previous_profile = state.get("previousProfile")
+    previous_active = state.get("previousActive")
+
+    if previous_profile:
+        step("Restore " + profile_name, "running")
+        settings: list[tuple[str, str]] = []
+        for key in SETTING_FIELDS:
+            if key == "ipv4.routes":
+                continue
+            if key in previous_profile:
+                settings.append((key, previous_profile[key][0]))
+        if settings:
+            ok, err = set_settings(profile_name, settings)
+            if not ok:
+                step("Restore " + profile_name, "error", err)
+                return fail(err or "Could not restore the profile.", 1)
+        code, _, err = nm("connection", "modify", profile_name, "ipv4.routes", "", timeout=20)
+        for route in previous_profile.get("ipv4.routes", []):
+            nm("connection", "modify", profile_name, "+ipv4.routes", route, timeout=20)
+        step("Restore " + profile_name, "ok", "Previous profile settings restored")
+        uuid = state.get("uuid") or ""
+        if state.get("previousMeta") is not None and uuid:
+            set_meta(uuid, state["previousMeta"])
+        else:
+            drop_meta(profile_name=profile_name)
+    else:
+        step("Remove " + profile_name, "running")
+        if state.get("created"):
+            code, _, err = nm("connection", "delete", profile_name, timeout=20)
+        else:
+            code, _, err = nm("connection", "modify", profile_name, "connection.autoconnect", "no", timeout=20)
+        if code != 0 and "unknown" not in err.lower() and "not found" not in err.lower():
+            step("Remove " + profile_name, "warn", err)
+        else:
+            step("Remove " + profile_name, "ok", "Splitwire profile removed" if state.get("created") else "Auto-connect disabled")
+            if state.get("created"):
+                drop_meta(profile_name=profile_name)
+
+    if previous_active and previous_active != profile_name:
+        step("Reactivate " + previous_active, "running")
+        code, _, err = nm("connection", "up", previous_active, timeout=45)
+        step("Reactivate " + previous_active, "ok" if code == 0 else "warn", err or "Connection is up")
+    elif not previous_active and iface:
+        step("Leave " + iface + " disconnected", "running")
+        code, _, err = nm("device", "disconnect", iface, timeout=20)
+        if code == 0 or "not active" in err.lower():
+            step("Leave " + iface + " disconnected", "ok", "Already disconnected" if code != 0 else "Interface left down")
+        else:
+            step("Leave " + iface + " disconnected", "warn", err)
+
+    try:
+        LAST_FILE.unlink()
+    except OSError:
+        pass
+
+    log({"action": "revert", "iface": iface, "ok": True})
+    result = {"ok": True, "reverted": True, "steps": ordered_steps()}
+    if args.progress:
+        out({"event": "done", **result})
+    else:
+        out(result)
+    return 0
+
+
+# --------------------------------------------------------------------- doctor
+
+
+def cmd_doctor(args) -> int:
+    snap = snapshot(light=True)
+    checks: list[dict] = []
+
+    def add(check_id: str, title: str, status: str, detail: str, hint: str = "") -> None:
+        checks.append({"id": check_id, "title": title, "status": status, "detail": detail, "hint": hint})
+
+    code, stdout, err = nm("general", "status")
+    if code == 0:
+        add("manager", "NetworkManager", "ok", stdout.strip().replace("\n", " · "))
+    else:
+        add("manager", "NetworkManager", "error", err or "nmcli is not answering", "Start NetworkManager.")
+
+    permissions: dict[str, str] = {}
+    code, stdout, _ = nm("general", "permissions")
+    if code == 0:
+        for line in stdout.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2:
+                permissions[parts[0]] = parts[-1]
+    modify = permissions.get("org.freedesktop.NetworkManager.settings.modify.system")
+    if modify == "yes":
+        add("permission", "Write access", "ok", "settings.modify.system is authorized")
+    elif modify == "auth":
+        add(
+            "permission",
+            "Write access",
+            "warn",
+            "NetworkManager will ask for authentication on every change",
+            "Add your user to the wheel group for passwordless local management.",
+        )
+    elif modify is None:
+        add("permission", "Write access", "warn", "Could not read NetworkManager permissions")
+    else:
+        add(
+            "permission",
+            "Write access",
+            "error",
+            "settings.modify.system is denied",
+            "Run with sudo, or add your user to the wheel group.",
+        )
+
+    eth = snap.get("interfaces", [])
+    if not eth:
+        add("interfaces", "Ethernet interfaces", "error", "No ethernet interface is visible to NetworkManager")
+    else:
+        add(
+            "interfaces",
+            "Ethernet interfaces",
+            "ok",
+            ", ".join(item["name"] + (" (up)" if item["connected"] else "") for item in eth),
+        )
+        cabled = [item for item in eth if item.get("carrier")]
+        add(
+            "carrier",
+            "Cable",
+            "ok" if cabled else "warn",
+            (", ".join(item["name"] for item in cabled) + " has carrier") if cabled else "No cable detected on any ethernet port",
+            "" if cabled else "Plug the cable in; profiles can still be prepared now.",
+        )
+
+    defaults = [row for row in snap.get("routes", []) if row["dst"] == "default"]
+    if len(defaults) > 1:
+        metrics = sorted({row.get("metric") for row in defaults})
+        add(
+            "defaults",
+            "Default routes",
+            "ok" if len(set(metrics)) == len(metrics) else "warn",
+            f"{len(defaults)} defaults, metrics {', '.join(str(value) for value in metrics)}",
+            "Equal metrics make the default route selection ambiguous.",
+        )
+    elif defaults:
+        row = defaults[0]
+        add("defaults", "Default route", "ok", f"{row['dev']} via {row.get('gateway') or 'on-link'} (metric {row.get('metric')})")
+    else:
+        add("defaults", "Default route", "warn", "No default route; internet is unreachable")
+
+    split_active = [
+        item
+        for item in eth
+        if item.get("profile")
+        and item["profile"].get("mode") in ("split", "isolated")
+        and item.get("connected")
+    ]
+    for device in split_active:
+        name = device["name"]
+        default_dev = (snap.get("default") or {}).get("dev")
+        status = "ok" if default_dev != name else "error"
+        add(
+            "split-" + name,
+            "Split routing on " + name,
+            status,
+            ("Wi-Fi keeps the default route" if status == "ok" else f"{name} still owns the default route"),
+            "" if status == "ok" else "Re-apply the profile; never-default did not stick.",
+        )
+        for route in device["profile"].get("routes", []):
+            cidr = route.split()[0]
+            present = any(row.get("dst") == cidr and row.get("dev") == name for row in snap.get("routes", []))
+            add(
+                "route-" + cidr,
+                "Route " + cidr,
+                "ok" if present else "warn",
+                ("carried by " + name) if present else "not in the kernel routing table",
+            )
+
+    if snap.get("dns", {}).get("servers"):
+        add("dns", "DNS", "ok", ", ".join(snap["dns"]["servers"]))
+    else:
+        add("dns", "DNS", "warn", "No DNS servers are configured", "Set a DNS server in the profile.")
+
+    ok = all(check["status"] != "error" for check in checks)
+    out({"ok": ok, "checks": checks, "snapshot": snap})
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------------------------ main
+
+
+def add_spec_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--iface", default="", help="Ethernet interface, e.g. enp7s0")
+    parser.add_argument("--mode", default="split", choices=MODES)
+    parser.add_argument("--address", default="", help="IPv4 address, with or without /prefix")
+    parser.add_argument("--prefix", default="auto", help="Prefix length when the address has none (default: auto)")
+    parser.add_argument("--gateway", default="")
+    parser.add_argument("--routes", default="", help="Comma separated CIDRs, optionally 'CIDR next-hop'")
+    parser.add_argument("--dns", default="", help="Comma separated DNS servers")
+    parser.add_argument("--dns-search", dest="dns_search", default="")
+    parser.add_argument("--name", default="", help="Profile label (stored as splitwire/<label>)")
+    parser.add_argument("--metric", default=None)
+    parser.add_argument("--ipv6", default="auto", choices=("auto", "ignore", "disabled"))
+    parser.add_argument("--mtu", default=None)
+    parser.add_argument("--no-default", dest="no_default", action="store_true", help="DHCP without taking the default route")
+    parser.add_argument("--ignore-auto-dns", dest="ignore_auto_dns", action="store_true")
+    parser.add_argument("--no-autoconnect", dest="autoconnect", action="store_false")
+    parser.add_argument("--no-activate", dest="activate", action="store_false")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
+    parser.add_argument("--progress", action="store_true", help="Stream one JSON line per step")
+    parser.set_defaults(autoconnect=True, activate=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="splitwire", description="Dual-network control for NetworkManager.")
+    parser.add_argument("--version", action="version", version=f"splitwire {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_snap = sub.add_parser("snapshot", help="Print live interfaces, profiles, routes and DNS as JSON")
+    p_snap.add_argument("--light", action="store_true", help="Skip reachability probes")
+
+    p_check = sub.add_parser("check", help="Validate a configuration without changing anything")
+    add_spec_arguments(p_check)
+
+    p_apply = sub.add_parser("apply", help="Create or update a NetworkManager profile")
+    add_spec_arguments(p_apply)
+
+    p_revert = sub.add_parser("revert", help="Undo the last apply")
+    p_revert.add_argument("--iface", default="")
+    p_revert.add_argument("--progress", action="store_true")
+
+    p_delete = sub.add_parser("delete", help="Delete a Splitwire profile")
+    p_delete.add_argument("name")
+
+    p_down = sub.add_parser("down", help="Disconnect an interface")
+    p_down.add_argument("--iface", default="")
+
+    p_doctor = sub.add_parser("doctor", help="Run diagnostics")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "snapshot":
+            out(snapshot(light=args.light))
+            return 0
+
+        if args.command == "check":
+            spec = vars(args).copy()
+            spec.pop("command", None)
+            snapshot_data = snapshot(light=True)
+            out(validate_spec(spec, snapshot_data))
+            return 0
+
+        if args.command == "apply":
+            spec = vars(args).copy()
+            dry_run = spec.pop("dry_run", False)
+            progress = spec.pop("progress", False)
+            spec.pop("command", None)
+            if dry_run:
+                snap = snapshot(light=True)
+                result = validate_spec(spec, snap)
+                result["dryRun"] = True
+                result["applied"] = False
+                out(result)
+                return 0 if result["ok"] else 2
+            result = apply_spec(spec, progress=progress)
+            if progress:
+                out({"event": "done", **result})
+            else:
+                out(result)
+            return 0 if result.get("ok") else 2
+
+        if args.command == "revert":
+            return cmd_revert(args)
+
+        if args.command == "delete":
+            if not args.name.startswith(PROFILE_PREFIX):
+                return fail(f"Refusing to delete '{args.name}': not a Splitwire profile.", 2)
+            code, _, err = nm("connection", "delete", args.name, timeout=20)
+            if code == 0:
+                drop_meta(profile_name=args.name)
+            out({"ok": code == 0, "errors": [] if code == 0 else [err]})
+            return 0 if code == 0 else 1
+
+        if args.command == "down":
+            iface = args.iface
+            if not iface:
+                snap = snapshot(light=True)
+                iface = snap["interfaces"][0]["name"] if snap["interfaces"] else ""
+            if not iface:
+                return fail("No ethernet interface found.")
+            code, _, err = nm("device", "disconnect", iface, timeout=20)
+            out({"ok": code == 0, "errors": [] if code == 0 else [err], "iface": iface})
+            return 0 if code == 0 else 1
+
+        if args.command == "doctor":
+            return cmd_doctor(args)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # noqa: BLE001 - the plugin must get JSON, never a traceback
+        return fail(f"{type(exc).__name__}: {exc}")
+
+    return fail("Unknown command.", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
