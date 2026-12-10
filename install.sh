@@ -17,14 +17,26 @@ fi
 
 chmod +x "$HERE/bin/splitwire"
 mkdir -p "$(dirname "$TARGET")"
-rm -rf "$TARGET"
-mkdir -p "$TARGET"
+
+# An older development install may have been a symlink; replace it with a real
+# folder so the copy below is the only thing the shell sees.
+if [ -L "$TARGET" ]; then
+  rm -f "$TARGET"
+fi
 
 if command -v rsync >/dev/null 2>&1; then
-  rsync -a --exclude '.git' --exclude 'tests' --exclude '__pycache__' --exclude '*.pyc' "$HERE/" "$TARGET/"
+  # Sync in place. Removing the plugin folder out from under a running shell
+  # makes it lose the widget until a restart; rsync keeps the directory alive.
+  mkdir -p "$TARGET"
+  rsync -a --delete --delete-excluded \
+    --exclude '.git' --exclude 'tests' --exclude '__pycache__' --exclude '*.pyc' \
+    --exclude 'install.sh' --exclude 'update.sh' \
+    "$HERE/" "$TARGET/"
 else
+  rm -rf "$TARGET"
+  mkdir -p "$TARGET"
   cp -r "$HERE/." "$TARGET/"
-  rm -rf "$TARGET/.git" "$TARGET/tests" "$TARGET/__pycache__"
+  rm -rf "$TARGET/.git" "$TARGET/tests" "$TARGET/__pycache__" "$TARGET/install.sh" "$TARGET/update.sh"
 fi
 
 chmod +x "$TARGET/bin/splitwire"

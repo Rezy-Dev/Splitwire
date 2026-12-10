@@ -20,6 +20,12 @@ The installer copies the plugin to `~/.config/omarchy/plugins/rezydev.splitwire`
 validates it, and puts the widget on the bar. If the glyph does not appear,
 run `omarchy-shell shell reloadPlugins`.
 
+To update later, from the same checkout:
+
+```bash
+./update.sh
+```
+
 # License
 
 MIT
