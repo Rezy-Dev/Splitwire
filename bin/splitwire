@@ -1320,6 +1320,48 @@ def cmd_revert(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------------- activate
+
+
+def cmd_activate(args) -> int:
+    name = (args.name or "").strip()
+    if not name.startswith(PROFILE_PREFIX):
+        return fail(f"Refusing to activate '{name}': not a Splitwire profile.", 2)
+    props = nm_show("connection", name, ["connection.interface-name", "connection.autoconnect"])
+    if not props:
+        return fail(f"Profile {name} was not found.")
+
+    iface = first(props.get("connection.interface-name"))
+    # Activating a saved profile makes it the one a replug should pick.
+    nm(
+        "connection", "modify", name,
+        "connection.autoconnect", "yes",
+        "connection.autoconnect-priority", "50",
+        timeout=20,
+    )
+    if iface:
+        for other in profiles():
+            if other["name"] != name and other.get("iface") == iface and other.get("autoconnect"):
+                nm("connection", "modify", other["name"], "connection.autoconnect", "no", timeout=10)
+
+    code, _, err = nm("connection", "up", name, timeout=45)
+    pending = False
+    if code != 0:
+        if re.search(r"not available|no carrier|unavailable|not compatible", err, re.I):
+            pending = True
+        elif re.search(r"not authorized|not permitted|permission", err, re.I):
+            return fail(
+                "NetworkManager refused the change (not authorized). "
+                "Add your user to the wheel group or run the tool with sudo."
+            )
+        else:
+            return fail(err or "Could not activate the profile.")
+
+    log({"action": "activate", "profile": name, "ok": True, "pending": pending})
+    out({"ok": True, "activated": True, "pending": pending, "profile": name})
+    return 0
+
+
 # --------------------------------------------------------------------- doctor
 
 
@@ -1481,6 +1523,9 @@ def main(argv: list[str] | None = None) -> int:
     p_revert.add_argument("--iface", default="")
     p_revert.add_argument("--progress", action="store_true")
 
+    p_activate = sub.add_parser("activate", help="Activate a saved Splitwire profile")
+    p_activate.add_argument("--name", required=True)
+
     p_delete = sub.add_parser("delete", help="Delete a Splitwire profile")
     p_delete.add_argument("name")
 
@@ -1524,6 +1569,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "revert":
             return cmd_revert(args)
+
+        if args.command == "activate":
+            return cmd_activate(args)
 
         if args.command == "delete":
             if not args.name.startswith(PROFILE_PREFIX):

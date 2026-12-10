@@ -40,6 +40,9 @@ Panel {
     function refresh() { root.refresh() }
     function applyCurrent() { root.beginApply() }
     function restore() { root.beginRestore() }
+    function switchProfile(name: string) { root.switchProfile(name) }
+    function deleteProfile(name: string) { root.deleteProfile(name) }
+    function loadProfile(name: string) { root.loadProfile(name) }
   }
 
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/+$/, ""))
@@ -62,6 +65,10 @@ Panel {
   property string dns: ""
   property string dnsSearch: ""
   property string profileLabel: ""
+  property string loadedProfileName: ""
+  property string switchingProfile: ""
+  property string deletingProfile: ""
+  property string deletingName: ""
   property bool autoconnect: true
   property bool disableIpv6: false
   property bool noDefault: false
@@ -93,17 +100,45 @@ Panel {
     return list.length > 0 ? list[0] : null
   }
   readonly property var defaultRoute: snap.default || null
-  readonly property var savedProfile: {
+  readonly property var profileList: {
     var list = snap.profiles || []
+    var result = []
+    for (var i = 0; i < list.length; i++) {
+      if (!selectedIface || !list[i].iface || list[i].iface === selectedIface) result.push(list[i])
+    }
+    return result
+  }
+  readonly property string activeProfileName: selectedDevice && selectedDevice.profile ? selectedDevice.profile.name : ""
+  readonly property var fallbackProfile: {
+    var list = profileList
     var fallback = null
     for (var i = 0; i < list.length; i++) {
-      if (list[i].iface !== selectedIface) continue
       if (list[i].autoconnect) return list[i]
       if (!fallback) fallback = list[i]
     }
     return fallback
   }
-  readonly property var shownProfile: selectedDevice && selectedDevice.profile ? selectedDevice.profile : savedProfile
+  readonly property var loadedProfile: {
+    if (loadedProfileName === "") return null
+    var list = snap.profiles || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === loadedProfileName) return list[i]
+    }
+    return null
+  }
+  readonly property var shownProfile: loadedProfile
+    ? loadedProfile
+    : (selectedDevice && selectedDevice.profile ? selectedDevice.profile : fallbackProfile)
+
+  readonly property string profileHint: {
+    var target = Model.fitName(profileLabel, selectedIface)
+    var exists = false
+    var list = snap.profiles || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === target) { exists = true; break }
+    }
+    return strings.t(exists ? "hint.profileUpdate" : "hint.profileCreate").arg(target)
+  }
   readonly property var rollback: snap.rollback || ({ available: false })
   readonly property var defaultOnOther: !!(defaultRoute && selectedDevice && defaultRoute.dev !== selectedDevice.name)
   readonly property bool busy: phase === "applying" || phase === "restoring"
@@ -231,6 +266,20 @@ Panel {
   }
 
   Timer {
+    id: noticeTimer
+    interval: 5000
+    repeat: false
+    onTriggered: root.notice = ""
+  }
+
+  Timer {
+    id: deleteConfirmTimer
+    interval: 3200
+    repeat: false
+    onTriggered: root.deletingProfile = ""
+  }
+
+  Timer {
     id: confirmTimer
     interval: 4000
     repeat: false
@@ -299,6 +348,42 @@ Panel {
     dns = (device.dns || []).join(", ")
     dnsSearch = ""
     profileLabel = String(device.name || "")
+  }
+
+  function shortName(name) {
+    return String(name || "").replace(/^splitwire\//, "")
+  }
+
+  function showNotice(text, isError) {
+    notice = text
+    noticeError = isError
+    noticeTimer.restart()
+  }
+
+  function loadProfile(name) {
+    if (!name || busy) return
+    loadedProfileName = name
+    formDirty = false
+    hydrate(true)
+    runCheck()
+  }
+
+  function switchProfile(name) {
+    if (!name || switchingProfile !== "" || busy) return
+    switchingProfile = name
+    activateHelper.start([helperPath, "activate", "--name", name])
+  }
+
+  function deleteProfile(name) {
+    if (!name || busy) return
+    if (deletingProfile !== name) {
+      deletingProfile = name
+      deleteConfirmTimer.restart()
+      return
+    }
+    deletingProfile = ""
+    deletingName = name
+    removeHelper.start([helperPath, "delete", name])
   }
 
   function markEdited() {
@@ -437,6 +522,13 @@ Panel {
         root.scanError = ""
         var firstLoad = Object.keys(root.snap).length === 0
         root.snap = data
+        if (root.loadedProfileName !== "") {
+          var stillThere = false
+          for (var i = 0; i < (data.profiles || []).length; i++) {
+            if (data.profiles[i].name === root.loadedProfileName) stillThere = true
+          }
+          if (!stillThere) root.loadedProfileName = ""
+        }
         root.ensureInterface()
         if (firstLoad || !root.formDirty) root.hydrate(false)
         if (root.opened && !root.checking) root.runCheck()
@@ -479,6 +571,10 @@ Panel {
           root.upsertStep({ index: i, title: payload.steps[i].title, detail: payload.steps[i].detail, status: payload.steps[i].status })
         }
       }
+      if (payload.ok && payload.profile) {
+        root.loadedProfileName = payload.profile
+        root.formDirty = false
+      }
       var errors = payload.errors || []
       var detail = errors.length > 0 ? errors.join(" · ") : (payload.ok ? strings.t("notice.applied") : strings.t("notice.failed"))
       if (payload.warnings && payload.warnings.length > 0 && payload.ok) {
@@ -498,8 +594,60 @@ Panel {
     onFinished: function(exitCode, stdout, stderr) {
       var payload = root.applyResult && root.applyResult.event === "done" ? root.applyResult : root.lastJson(stdout)
       if (!payload) payload = ({ ok: false, errors: [stderr || strings.t("error.helper")] })
+      if (payload.ok) root.loadedProfileName = ""
       var errors = payload.errors || []
       root.finishPhase(payload.ok === true, errors.length > 0 ? errors.join(" · ") : strings.t("notice.reverted"))
+    }
+  }
+
+  Helper {
+    id: activateHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      var payload = root.lastJson(stdout)
+      var name = root.switchingProfile
+      root.switchingProfile = ""
+      if (payload && payload.ok) {
+        root.loadedProfileName = name
+        root.formDirty = false
+        root.hydrate(true)
+        root.showNotice(
+          payload.pending
+            ? strings.t("notice.switchPending").arg(root.shortName(name))
+            : strings.t("notice.switched").arg(root.shortName(name)),
+          false
+        )
+        root.refresh()
+      } else {
+        root.showNotice(
+          payload && payload.errors && payload.errors.length > 0
+            ? payload.errors[0]
+            : (stderr || strings.t("notice.failed")),
+          true
+        )
+      }
+    }
+  }
+
+  Helper {
+    id: removeHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      var payload = root.lastJson(stdout)
+      var name = root.deletingName
+      root.deletingName = ""
+      if (!payload || !payload.ok) {
+        root.showNotice(
+          payload && payload.errors && payload.errors.length > 0
+            ? payload.errors[0]
+            : (stderr || strings.t("notice.failed")),
+          true
+        )
+        return
+      }
+      if (root.loadedProfileName === name) root.loadedProfileName = ""
+      root.formDirty = false
+      root.hydrate(true)
+      root.showNotice(strings.t("notice.deleted").arg(root.shortName(name)), false)
+      root.refresh()
     }
   }
 
@@ -734,6 +882,7 @@ Panel {
                 if (root.busy) return
                 if (root.selectedIface !== modelData.name) {
                   root.selectedIface = modelData.name
+                  root.loadedProfileName = ""
                   root.formDirty = false
                   root.confirmDown = false
                   root.hydrate(true)
@@ -753,6 +902,136 @@ Panel {
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
           wrapMode: Text.Wrap
+        }
+
+        // ---------------------------------------------------- saved profiles
+
+        PanelSectionHeader {
+          Layout.fillWidth: true
+          visible: root.profileList.length > 0
+          text: strings.t("section.profiles")
+          foreground: Commons.Color.popups.text
+        }
+
+        ColumnLayout {
+          Layout.fillWidth: true
+          spacing: Style.spacing.xs
+          visible: root.profileList.length > 0
+
+          Repeater {
+            model: root.profileList
+
+            delegate: Rectangle {
+              id: profileRow
+              Layout.fillWidth: true
+              implicitHeight: Style.space(40)
+              radius: Style.cornerRadius
+
+              readonly property bool isActive: modelData.name === root.activeProfileName
+              readonly property bool isLoaded: modelData.name === root.loadedProfileName
+              readonly property bool isDeleting: modelData.name === root.deletingProfile
+
+              color: isLoaded
+                ? Util.alpha(Commons.Color.accent, 0.10)
+                : (profileHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
+              border.width: 1
+              border.color: isLoaded ? Util.alpha(Commons.Color.accent, 0.30) : "transparent"
+
+              Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+              Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+
+              MouseArea {
+                anchors.fill: parent
+                onClicked: root.loadProfile(modelData.name)
+              }
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.spacing.controlPaddingX
+                anchors.rightMargin: Style.spacing.controlPaddingX
+                spacing: Style.spacing.sm
+
+                Rectangle {
+                  width: Style.space(6)
+                  height: width
+                  radius: width / 2
+                  color: profileRow.isActive ? Commons.Color.accent : Commons.Color.muted
+                  Layout.alignment: Qt.AlignVCenter
+                }
+
+                ColumnLayout {
+                  spacing: 0
+                  Layout.fillWidth: true
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.shortName(modelData.name)
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    text: {
+                      var label = Model.modeLabel(modelData.mode)
+                      if (modelData.address) label += " · " + modelData.address
+                      else if (modelData.mode === "dhcp") label += " · " + strings.t("label.lease")
+                      return label
+                    }
+                    color: Commons.Color.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                  }
+                }
+
+                Text {
+                  visible: profileRow.isActive
+                  textFormat: Text.PlainText
+                  text: strings.t("label.active")
+                  color: Commons.Color.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  Layout.alignment: Qt.AlignVCenter
+                }
+
+                Button {
+                  visible: !profileRow.isActive
+                  Layout.alignment: Qt.AlignVCenter
+                  text: strings.t("action.switch")
+                  iconText: root.switchingProfile === modelData.name ? "\u{F0772}" : "\u{F0054}"
+                  iconSpinning: root.switchingProfile === modelData.name
+                  horizontalPadding: Style.spacing.sm
+                  verticalPadding: Style.spacing.xxs
+                  bordered: true
+                  foreground: Commons.Color.popups.text
+                  accent: Commons.Color.accent
+                  onClicked: root.switchProfile(modelData.name)
+                }
+
+                Button {
+                  opacity: (profileHover.hovered || profileRow.isDeleting) ? 1 : 0
+                  enabled: opacity > 0
+                  Layout.alignment: Qt.AlignVCenter
+                  text: ""
+                  iconText: profileRow.isDeleting ? "\u{F0026}" : "\u{F01B4}"
+                  tooltipText: profileRow.isDeleting ? strings.t("action.confirmDelete") : strings.t("action.delete")
+                  foreground: profileRow.isDeleting ? Commons.Color.urgent : Commons.Color.muted
+                  horizontalPadding: Style.spacing.sm
+                  verticalPadding: Style.spacing.xxs
+                  bordered: true
+                  onClicked: root.deleteProfile(modelData.name)
+                }
+              }
+
+              HoverHandler { id: profileHover }
+            }
+          }
         }
 
         // ------------------------------------------------------------- mode
@@ -903,6 +1182,7 @@ Panel {
             label: strings.t("label.profile")
             placeholder: strings.t("placeholder.profile")
             value: root.profileLabel
+            hint: root.profileHint
             foreground: Commons.Color.popups.text
             onEdited: {
               root.profileLabel = text
@@ -1002,6 +1282,45 @@ Panel {
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.Wrap
             Behavior on color { ColorAnimation { duration: Style.duration(160) } }
+          }
+        }
+
+        // ---------------------------------------------------------- notice
+
+        Rectangle {
+          Layout.fillWidth: true
+          visible: root.phase === "idle" && root.notice !== ""
+          implicitHeight: noticeRow.implicitHeight + Style.spacing.sm * 2
+          radius: Style.cornerRadius
+          color: root.noticeError ? Util.alpha(Commons.Color.urgent, 0.10) : Util.alpha(Commons.Color.accent, 0.10)
+          border.width: 1
+          border.color: root.noticeError ? Util.alpha(Commons.Color.urgent, 0.30) : Util.alpha(Commons.Color.accent, 0.30)
+
+          RowLayout {
+            id: noticeRow
+            anchors.fill: parent
+            anchors.leftMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            spacing: Style.spacing.sm
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.noticeError ? "\u{F0159}" : "\u{F012C}"
+              color: root.noticeError ? Commons.Color.urgent : Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              Layout.alignment: Qt.AlignVCenter
+            }
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.notice
+              color: root.noticeError ? Commons.Color.urgent : Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
           }
         }
 

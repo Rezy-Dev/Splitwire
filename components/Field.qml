@@ -41,7 +41,7 @@ Item {
   onValueChanged: {
     if (input.text === value) return
     input.text = value
-    input.cursorPosition = 0
+    input.cursorPosition = input.text.length
   }
 
   RowLayout {

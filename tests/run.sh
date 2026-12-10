@@ -163,6 +163,23 @@ assert_json "revert succeeds" "d['ok'] and d['reverted'] is True"
 assert_log "revert deletes the created profile" "any(call[:2] == ['connection', 'delete'] for call in lines)"
 [ ! -f "$SPLITWIRE_STATE_DIR/last.json" ] && pass "revert clears the rollback point" || fail "revert clears the rollback point"
 
+# ----------------------------------------------------------------- switching
+
+export FAKE_EXISTING=1
+reset_log
+OUT="$("$BIN" activate --name splitwire/test)"
+assert_json "activate succeeds" "d['ok'] and d['activated'] is True"
+assert_log "activate brings the profile up" "any(call[:3] == ['connection', 'up', 'splitwire/test'] for call in lines)"
+assert_log "activate makes it the preferred profile" "any(call[:3] == ['connection', 'modify', 'splitwire/test'] and 'connection.autoconnect' in call for call in lines)"
+
+set +e
+OUT="$("$BIN" activate --name 'Wired connection 1')"
+RC=$?
+set -e
+assert_json "activate refuses foreign profiles" "not d['ok']"
+[ "$RC" = 2 ] && pass "activate exits 2 for foreign profiles" || fail "activate exits 2 for foreign profiles" "rc=$RC"
+unset FAKE_EXISTING
+
 # ------------------------------------------------------------ internet mode
 
 reset_log

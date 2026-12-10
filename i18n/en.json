@@ -64,5 +64,16 @@
   "notice.disconnected": "Port disconnected",
   "notice.failed": "The helper reported an error",
   "error.helper": "The Splitwire helper did not return JSON.",
-  "placeholder.addressShort": "e.g. 10.10.10.5"
+  "placeholder.addressShort": "e.g. 10.10.10.5",
+  "section.profiles": "PROFILES",
+  "label.lease": "lease",
+  "label.active": "Active",
+  "action.switch": "Switch",
+  "action.delete": "Delete profile",
+  "action.confirmDelete": "Click again to delete",
+  "hint.profileCreate": "Creates %1",
+  "hint.profileUpdate": "Updates %1",
+  "notice.switched": "Switched to %1",
+  "notice.switchPending": "%1 saved · activates when the cable is up",
+  "notice.deleted": "Deleted %1"
 }

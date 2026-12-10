@@ -5,7 +5,8 @@ internet while the ethernet cable carries internal routes, or the cable takes
 over as the default route, or it runs isolated with no gateway at all. Static
 and DHCP addressing, DNS, automatic subnet detection, live validation and a
 one-click rollback are stored as NetworkManager profiles, so the setup survives
-a replug and a reboot.
+a replug and a reboot. Saved profiles switch with one click and can be deleted
+without leaving the panel.
 
 # Installation
 
