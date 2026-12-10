@@ -188,6 +188,7 @@ Panel {
     if (opened) {
       if (phase === "done" || phase === "restored") phase = "idle"
       root.refresh()
+      focusTimer.restart()
     }
     confirmDown = false
   }
@@ -198,6 +199,28 @@ Panel {
     running: Number(root.setting("pollSeconds", 8)) > 0
     repeat: true
     onTriggered: if (!root.busy) root.refresh(true)
+  }
+
+  // Focus after the layer surface has actually mapped. A callLater from the
+  // open handler runs before Wayland commits the new surface, so the field
+  // would take focus into a window that did not exist yet.
+  Timer {
+    id: focusTimer
+    interval: 140
+    repeat: false
+    onTriggered: {
+      var target = root.mode === "dhcp" ? dnsField.input : addressField.input
+      if (!target) return
+      popup.focusTarget = target
+      target.forceActiveFocus()
+    }
+  }
+
+  Connections {
+    target: popup
+    function onBackingWindowVisibleChanged() {
+      if (popup.open && popup.backingWindowVisible) focusTimer.restart()
+    }
   }
 
   Timer {
@@ -500,12 +523,18 @@ Panel {
 
   // ------------------------------------------------------------------ popup
 
-  PopupCard {
+  KeyboardPanel {
     id: popup
     anchorItem: barSlot
     bar: root.bar
     owner: root
     open: root.opened
+    // A form needs a surface that actually owns the keyboard. KeyboardPanel
+    // primes layer-shell focus on every open; the xdg popup this used to be
+    // only got keys after a click had already moved focus. focusTarget is set
+    // on open, not bound, because the alias is still null while the component
+    // is being constructed.
+    centerOnBar: false
     contentWidth: popup.fittedContentWidth(Style.space(452))
     contentHeight: popup.fittedContentHeight(flick.height)
 
@@ -777,6 +806,7 @@ Panel {
           visible: root.phase === "idle"
 
           Field {
+            id: addressField
             Layout.fillWidth: true
             label: strings.t("label.address")
             placeholder: strings.t("placeholder.addressShort")
@@ -844,6 +874,7 @@ Panel {
           }
 
           Field {
+            id: dnsField
             Layout.fillWidth: true
             label: strings.t("label.dns")
             placeholder: strings.t("placeholder.dns")
