@@ -63,7 +63,6 @@ Panel {
   property string gateway: ""
   property string routes: ""
   property string dns: ""
-  property string dnsSearch: ""
   property string profileLabel: ""
   property string loadedProfileName: ""
   property string switchingProfile: ""
@@ -335,7 +334,6 @@ Panel {
       gateway = profile.gateway || ""
       routes = (profile.routes || []).map(function(route) { return String(route).split(" ")[0] }).join(", ")
       dns = (profile.dns || []).join(", ")
-      dnsSearch = (profile.dnsSearch || []).join(" ")
       profileLabel = String(profile.name || "").replace(/^splitwire\//, "")
       autoconnect = profile.autoconnect !== false
       noDefault = profile.mode === "dhcp" && profile.neverDefault === true
@@ -346,7 +344,6 @@ Panel {
     address = device.ipv4 && device.ipv4.length > 0 ? device.ipv4[0] : ""
     gateway = device.gateways && device.gateways.length > 0 ? device.gateways[0] : ""
     dns = (device.dns || []).join(", ")
-    dnsSearch = ""
     profileLabel = String(device.name || "")
   }
 
@@ -407,7 +404,6 @@ Panel {
     }
     if (mode === "split" && routes.trim() !== "") args.push("--routes", routes.trim())
     if (dns.trim() !== "") args.push("--dns", dns.trim())
-    if (dnsSearch.trim() !== "") args.push("--dns-search", dnsSearch.trim())
     if (profileLabel.trim() !== "") args.push("--name", profileLabel.trim())
     if (!autoconnect) args.push("--no-autoconnect")
     if (disableIpv6) args.push("--ipv6", "disabled")
@@ -1161,18 +1157,6 @@ Panel {
             foreground: Commons.Color.popups.text
             onEdited: {
               root.dns = text
-              root.markEdited()
-            }
-          }
-
-          Field {
-            Layout.fillWidth: true
-            label: strings.t("label.search")
-            placeholder: strings.t("placeholder.search")
-            value: root.dnsSearch
-            foreground: Commons.Color.popups.text
-            onEdited: {
-              root.dnsSearch = text
               root.markEdited()
             }
           }

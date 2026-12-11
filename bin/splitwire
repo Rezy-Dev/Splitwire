@@ -744,12 +744,6 @@ def validate_spec(spec: dict, snap: dict) -> dict:
             errors.append(f"'{domain}' is not a valid DNS search domain.")
         else:
             dns_search.append(domain)
-
-    if mode == "split" and dns_servers and not dns_search:
-        warnings.append(
-            "Internal DNS is set without a search domain. systemd-resolved will not send "
-            "plain queries to a link without the default route; add e.g. corp.local."
-        )
     if mode == "dhcp" and spec.get("ignore_auto_dns") and not dns_servers:
         warnings.append("Ignore automatic DNS is on but no manual DNS server was given; name resolution may break.")
 
