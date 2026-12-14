@@ -18,6 +18,7 @@ export SPLITWIRE_STATE_DIR="$TMP/state"
 export SPLITWIRE_NMCLI="$ROOT/tests/fixtures/nmcli"
 export SPLITWIRE_IP="$ROOT/tests/fixtures/ip"
 export SPLITWIRE_NO_PROBE=1
+export SPLITWIRE_DNS_OVERRIDE=0
 
 PASS=0
 FAIL=0
@@ -97,6 +98,28 @@ assert_json "rejects a bad DNS server" "not d['ok'] and 'DNS' in d['errors'][0]"
 OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5/28 --gateway 10.10.10.1)"
 assert_json "honours an explicit /28" "d['derived']['network'] == '10.10.10.0/28'"
 
+OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 \
+  --priority ethernet --dns 10.10.10.10 --dns-all)"
+assert_json "split+ethernet takes the default route" "d['derived']['priority'] == 'ethernet' and d['derived']['neverDefault'] is False and d['derived']['metric'] == 100"
+assert_json "split+ethernet plan names the default route" "any('default route' in p['title'] for p in d['plan'])"
+assert_json "split+ethernet needs no DNS warning" "not any('DNS' in w for w in d['warnings'])"
+
+OUT="$(SPLITWIRE_DNS_OVERRIDE=1 "$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 --dns 10.10.10.10 --dns-all)"
+assert_json "a system DNS override is reported" "any('global-dns' in w or 'system-wide DNS' in w for w in d['warnings'])"
+
+OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 --dns 10.10.10.10)"
+assert_json "split DNS without a domain warns" "any('search domain' in w or 'route to a domain' in w for w in d['warnings'])"
+
+OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 --dns 10.10.10.10 --dns-search corp.local)"
+assert_json "split DNS with a domain is clean" "not any('route to a domain' in w for w in d['warnings']) and d['derived']['dnsSearchEffective'] == ['corp.local']"
+
+OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 --dns 10.10.10.10 --dns-all)"
+assert_json "split DNS with dns-all is clean" "d['derived']['dnsAll'] is True and not any('route to a domain' in w for w in d['warnings'])"
+assert_json "dns-all becomes the ~. routing domain" "d['derived']['dnsSearchEffective'] == ['~.']"
+
+OUT="$("$BIN" check --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 --dns 10.10.10.10 --dns-all --dns-search corp.local)"
+assert_json "dns-all keeps the named domain beside ~." "d['derived']['dnsSearchEffective'] == ['corp.local', '~.']"
+
 # ------------------------------------------------------------------ dry run
 
 reset_log
@@ -162,6 +185,92 @@ OUT="$("$BIN" revert --progress | tail -n 1)"
 assert_json "revert succeeds" "d['ok'] and d['reverted'] is True"
 assert_log "revert deletes the created profile" "any(call[:2] == ['connection', 'delete'] for call in lines)"
 [ ! -f "$SPLITWIRE_STATE_DIR/last.json" ] && pass "revert clears the rollback point" || fail "revert clears the rollback point"
+
+# ------------------------------------------------------- priority + DNS pin
+
+reset_log
+OUT="$("$BIN" apply --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 \
+  --priority ethernet --dns 10.10.10.53 --dns-all --name pinned --progress | tail -n 1)"
+assert_json "pinned apply succeeds" "d['ok'] and d['derived']['priority'] == 'ethernet' and d['derived']['dnsAll'] is True"
+if FAKE_LOG="$FAKE_LOG" python3 - <<'PY'
+import json, os
+lines = [json.loads(line) for line in open(os.environ["FAKE_LOG"]) if line.strip()]
+calls = [
+    call for call in lines
+    if call[:3] == ["connection", "modify", "splitwire/pinned"] and "ipv4.never-default" in call
+]
+call = calls[-1]
+assert call[call.index("ipv4.gateway") + 1] == "10.10.10.1", call
+assert call[-2:] == ["ipv4.never-default", "no"], call
+assert call[call.index("ipv4.route-metric") + 1] == "100", call
+assert call[call.index("ipv4.dns-priority") + 1] == "-10", call
+PY
+then
+  pass "pinned apply keeps the gateway, metric 100 and dns-priority -10"
+else
+  fail "pinned apply keeps the gateway, metric 100 and dns-priority -10" "$(cat "$FAKE_LOG")"
+fi
+if python3 - "$SPLITWIRE_STATE_DIR/profiles.json" <<'PY'
+import json, sys
+meta = json.load(open(sys.argv[1]))
+entry = next(iter(meta.values()))
+assert entry["priority"] == "ethernet", entry
+assert entry["dnsAll"] is True, entry
+assert entry["dns"] == ["10.10.10.53"], entry
+PY
+then
+  pass "metadata stores priority, DNS and the dns-all flag"
+else
+  fail "metadata stores priority, DNS and the dns-all flag" "$(cat "$SPLITWIRE_STATE_DIR/profiles.json" 2>/dev/null)"
+fi
+if FAKE_LOG="$FAKE_LOG" python3 - <<'PY'
+import json, os
+lines = [json.loads(line) for line in open(os.environ["FAKE_LOG"]) if line.strip()]
+calls = [
+    call for call in lines
+    if call[:3] == ["connection", "modify", "splitwire/pinned"] and "ipv4.dns-search" in call
+]
+call = calls[-1]
+assert call[call.index("ipv4.dns-search") + 1] == "~.", call
+PY
+then
+  pass "pinned apply writes the ~. routing domain"
+else
+  fail "pinned apply writes the ~. routing domain" "$(cat "$FAKE_LOG")"
+fi
+
+reset_log
+OUT="$("$BIN" apply --iface enp7s0 --mode split --address 10.10.10.5 --gateway 10.10.10.1 \
+  --dns 10.10.10.53 --dns-search corp.local --name domained 2>&1 | tail -n 1)"
+assert_json "domained apply succeeds" "d['ok'] and d['derived']['dnsSearchEffective'] == ['corp.local']"
+if FAKE_LOG="$FAKE_LOG" python3 - <<'PY'
+import json, os
+lines = [json.loads(line) for line in open(os.environ["FAKE_LOG"]) if line.strip()]
+calls = [
+    call for call in lines
+    if call[:3] == ["connection", "modify", "splitwire/domained"] and "ipv4.dns-search" in call
+]
+call = calls[-1]
+assert call[call.index("ipv4.dns-search") + 1] == "corp.local", call
+PY
+then
+  pass "named domain apply writes only that domain"
+else
+  fail "named domain apply writes only that domain" "$(cat "$FAKE_LOG")"
+fi
+"$BIN" revert >/dev/null
+if python3 - "$SPLITWIRE_STATE_DIR/profiles.json" <<'PY'
+import json, sys
+meta = json.load(open(sys.argv[1]))
+entry = next(iter(meta.values()))
+assert entry["gateway"] == "10.10.10.1", entry
+PY
+then
+  pass "metadata keeps the split gateway NetworkManager would drop"
+else
+  fail "metadata keeps the split gateway NetworkManager would drop" "$(cat "$SPLITWIRE_STATE_DIR/profiles.json" 2>/dev/null)"
+fi
+"$BIN" revert >/dev/null 2>&1 || true
 
 # ----------------------------------------------------------------- switching
 

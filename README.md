@@ -37,9 +37,16 @@ To update later, from the same checkout:
 | **Isolated** | static, no gateway | none | one device, a switch, an appliance |
 | **Automatic** | DHCP | optional | the network hands out a lease |
 
-**Split** is the field-work mode. The cable gets an address and, if needed, a
-gateway for its own routes, but it never installs a `0.0.0.0/0` default route.
-Wi-Fi stays the default, so browsing, package updates and VPN keep working.
+**Split** is the field-work mode, and it carries a priority:
+
+- **Wi-Fi** (default) — Wi-Fi keeps the default route; the cable carries its own
+  subnet and the Internal routes.
+- **Ethernet** — the cable takes the default route (metric 100); the Internal
+  routes stay, and Wi-Fi becomes the fallback. Use it when the cable is the
+  internet uplink but you still want the internal ranges pinned.
+
+Either way the profile is one stable NetworkManager connection; switching
+priority rewrites `ipv4.never-default`, the gateway and the metric.
 
 **Internet** puts the default route on the cable. Everything follows the cable,
 including DNS that arrives over it. Use this when the ethernet port is the
@@ -121,23 +128,89 @@ Rules:
 
 ## DNS
 
-Optional. The server(s) go on the cable's profile; comma-separate several.
+Optional. The server(s) go on the cable's profile; comma-separate several. How
+they are used is decided by two things:
 
-In Split mode the cable has no default route, so `systemd-resolved` will not
-send ordinary lookups to that server. It is still used when the cable owns the
-default route (Internet mode), and you can always query it directly:
+**Domain** — the zone this resolver answers for. Queries for that zone go to
+this server; everything else keeps Wi-Fi DNS.
 
-```bash
-dig @10.10.10.10 host.corp.local
+```
+DNS:     10.10.10.10
+Domain:  corp.local
 ```
 
-There is no search-domain field in the panel. If you need one for a particular
-engagement, the CLI accepts it:
+`ping dc01` still uses Wi-Fi DNS, `ping dc01.corp.local` and `dig host.corp.local`
+go to `10.10.10.10` over the cable. This is split DNS, and it works even though
+the cable has no default route — NetworkManager registers the server against
+that domain on the link. That registration is what makes the server usable at
+all: **a DNS server with no domain and no all-lookups is never used.**
+
+**Use this DNS for all lookups** — every query goes to this server through the
+cable, with Wi-Fi DNS bypassed. The profile stores the routing domain `~.`,
+which NetworkManager forwards to the resolver:
+
+```
+DNS:     10.10.10.10
+All lookups: on
+```
+
+Use it when the client's resolver also answers internet names, or when internal
+names have no predictable suffix. Leave it off when the resolver is internal
+only, or browsing breaks as soon as it goes through the cable.
+
+### Omarchy's system DNS overrides profiles
+
+`omarchy dns Cloudflare|Google|AliDNS` does two things that break per-profile
+DNS:
+
+1. it writes NetworkManager's global-dns wildcard, which **replaces every
+   connection's DNS**, and
+2. it walks every ethernet and Wi-Fi profile and rewrites `ipv4.dns`.
+
+That is why a client DNS looks saved but does nothing. Splitwire detects both:
+
+- **Saved profile DNS was changed** — detected as drift, repaired automatically
+  when the panel refreshes, when the profile is activated, and on every Apply.
+- **A global override is active** — the DNS block shows a warning and a
+  **Hand DNS back to connections** button. It runs `omarchy dns DHCP` (the
+  supported, passwordless switch), then puts your saved profile DNS back.
+
+To do it from the CLI:
 
 ```bash
-./bin/splitwire apply --iface enp7s0 --mode split \
-  --address 10.10.10.5/24 --gateway 10.10.10.1 \
-  --dns 10.10.10.10 --dns-search corp.local --name lab
+./bin/splitwire dns-handoff
+./bin/splitwire doctor          # reports the override and any drift
+```
+
+If you want Cloudflare back afterwards, `omarchy dns Cloudflare` — and expect
+the same warning until you hand DNS back again.
+
+## Priority scenarios
+
+**Wi-Fi internet, cable internal, targets on the cable's subnet**
+
+```
+Split · Priority Wi-Fi · 10.10.10.5/24 · Gateway 10.10.10.1
+Internal: (empty) · DNS: (optional)
+```
+
+**Cable is the uplink, Wi-Fi as fallback, internal ranges pinned**
+
+```
+Split · Priority Ethernet · 10.10.10.5/24 · Gateway 10.10.10.1
+Internal: 10.20.0.0/16
+```
+
+**Client resolver for a known AD domain, Wi-Fi still default**
+
+```
+Split · Priority Wi-Fi · DNS 10.10.10.10 · Domain corp.local
+```
+
+**Client resolver answers everything**
+
+```
+Split · Priority Wi-Fi · DNS 10.10.10.10 · All lookups: on
 ```
 
 ## Scenarios
@@ -152,9 +225,9 @@ Internal: (empty) · DNS: (optional)
 **Wi-Fi internet, cable internal, targets are behind the gateway**
 
 ```
-Mode: Split · Address: 10.10.10.5/24 · Gateway: 10.10.10.1
+Mode: Split · Priority: Wi-Fi · Address: 10.10.10.5/24 · Gateway: 10.10.10.1
 Internal: 10.20.0.0/16, 172.16.5.0/24
-DNS: 10.10.10.10
+DNS: 10.10.10.10 · Domain: corp.local
 ```
 
 **Cable is the internet uplink**
@@ -163,6 +236,9 @@ DNS: 10.10.10.10
 Mode: Internet · Address: 192.168.50.20/24 · Gateway: 192.168.50.1
 DNS: 1.1.1.1 (or leave empty to use DHCP)
 ```
+
+Or keep Split and pick **Priority: Ethernet** when you also want the Internal
+routes pinned with a fixed metric.
 
 **Direct device: iDRAC, switch, camera, another laptop**
 
@@ -212,13 +288,17 @@ Save each setup under its own label (`lab`, `client-a`, `dhcp-lab`) and use
 ip -br addr show enp7s0        # the address and prefix
 ip route                       # connected + internal routes
 ip route get 10.20.5.20        # which route a target takes
-resolvectl status enp7s0       # DNS the link actually got
+ip route get 1.1.1.1           # which link carries the internet
+resolvectl status enp7s0       # DNS the link actually got, and its domains
+resolvectl dns enp7s0
 dig @10.10.10.10 host.corp.local
 ```
 
 If `ip route get` shows Wi-Fi for an internal target, the Internal entry is
 missing. If it shows the cable but nothing answers, the gateway or upstream
-route is the problem.
+route is the problem. If `resolvectl dns enp7s0` is empty while DNS is set, the
+server has no routing domain (add Domain or All lookups) or a global override
+is active.
 
 ## Profiles and rollback
 
@@ -236,10 +316,13 @@ CLI equivalents:
 
 ```bash
 ./bin/splitwire snapshot
-./bin/splitwire apply --iface enp7s0 --mode split \
+./bin/splitwire apply --iface enp7s0 --mode split --priority wifi \
   --address 10.10.10.5/24 --gateway 10.10.10.1 \
-  --routes 10.20.0.0/16 --dns 10.10.10.10 --name lab
+  --routes 10.20.0.0/16 --dns 10.10.10.10 --dns-search corp.local --name lab
+./bin/splitwire apply --iface enp7s0 --mode split --priority ethernet \
+  --address 10.10.10.5/24 --gateway 10.10.10.1 --name lab-uplink
 ./bin/splitwire activate --name splitwire/lab
+./bin/splitwire dns-handoff
 ./bin/splitwire delete splitwire/lab
 ./bin/splitwire revert
 ./bin/splitwire doctor
@@ -257,8 +340,12 @@ CLI equivalents:
   comes up.
 - **DHCP never finishes** — there is no DHCP server on that port; use a static
   address or Isolated mode.
-- **Two default routes** — Split and Isolated never add one. If a target still
-  leaves via the cable, check `ip route` for an old profile.
+- **Two default routes** — Split with Priority Wi-Fi and Isolated never add one.
+  If a target still leaves via the cable, check `ip route` for an old profile.
+- **DNS saved but nothing resolves** — set **Domain**, or turn on **All
+  lookups**; NetworkManager will not register a server with neither.
+- **DNS panel warning about Omarchy** — `omarchy dns` is overriding every
+  profile. Press **Hand DNS back to connections**, or `./bin/splitwire dns-handoff`.
 
 # License
 

@@ -143,6 +143,89 @@ def read_int(path: Path) -> int | None:
         return None
 
 
+def system_dns_override() -> bool:
+    """True when NetworkManager has a global-dns wildcard (omarchy dns does)."""
+    forced = os.environ.get("SPLITWIRE_DNS_OVERRIDE")
+    if forced in ("0", "1"):
+        return forced == "1"
+    try:
+        for path in Path("/etc/NetworkManager/conf.d").glob("*.conf"):
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "[global-dns-domain-*]" in text:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def link_dns_servers(iface: str) -> list[str]:
+    """DNS NetworkManager actually applied to the device's IP configuration."""
+    props = nm_show("device", iface, ["IP4.DNS"])
+    return [value for value in props.get("IP4.DNS", []) if value]
+
+
+def profile_dns(name: str) -> list[str]:
+    props = nm_show("connection", name, ["ipv4.dns"])
+    return [item.strip() for item in first(props.get("ipv4.dns")).split(",") if item.strip()]
+
+
+def repair_profile_dns(name: str, servers: list[str], iface: str) -> bool:
+    """Put a profile's DNS back after another tool rewrote it.
+
+    `omarchy dns` walks every ethernet/wifi profile and overwrites ipv4.dns,
+    so a Splitwire profile can silently lose the client's resolver. The saved
+    servers are re-applied here and the link refreshed.
+    """
+    if not name or not servers:
+        return False
+    if sorted(profile_dns(name)) == sorted(servers):
+        return True
+    code, _, _ = nm("connection", "modify", name, "ipv4.dns", ",".join(servers), timeout=15)
+    if code != 0:
+        return False
+    if iface:
+        nm("device", "reapply", iface, timeout=15)
+    return sorted(profile_dns(name)) == sorted(servers)
+
+
+def hand_dns_to_profiles() -> tuple[bool, str]:
+    """Stop Omarchy's global DNS from overriding every connection.
+
+    `omarchy dns DHCP` removes NetworkManager's global-dns wildcard and hands
+    DNS back to each connection, which is exactly what per-profile DNS needs.
+    It is the supported, passwordless switch the Omarchy binary itself
+    documents.
+    """
+    omarchy = shutil.which("omarchy")
+    if not omarchy:
+        return False, "omarchy was not found"
+    code, _, err = run([omarchy, "dns", "DHCP"], timeout=60)
+    if code != 0:
+        return False, err or "omarchy dns DHCP failed"
+    return not system_dns_override(), "DNS handed back to the connections"
+
+
+def system_dns_override() -> bool:
+    """True when NetworkManager has a global-dns wildcard (omarchy dns does)."""
+    forced = os.environ.get("SPLITWIRE_DNS_OVERRIDE")
+    if forced in ("0", "1"):
+        return forced == "1"
+    try:
+        for path in Path("/etc/NetworkManager/conf.d").glob("*.conf"):
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "[global-dns-domain-*]" in text:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 # -------------------------------------------------------------------- topology
 
 
@@ -253,6 +336,10 @@ def save_meta(profile_name: str, uuid: str, iface: str, derived: dict) -> None:
         "iface": iface,
         "mode": derived.get("mode", ""),
         "gateway": derived.get("gateway", ""),
+        "priority": derived.get("priority", ""),
+        "dns": derived.get("dns", []),
+        "dnsAll": bool(derived.get("dnsAll", False)),
+        "dnsSearch": derived.get("dnsSearch", []),
         "updated": int(time.time()),
     }
     write_meta(meta)
@@ -283,6 +370,11 @@ def build_profile(name: str, uuid: str, iface: str, props: dict) -> dict:
     never_default = first(props.get("ipv4.never-default"), "no") == "yes"
     gateway = first(props.get("ipv4.gateway"))
     route_list = parse_routes_property(props.get("ipv4.routes", []))
+    actual_dns = [item.strip() for item in first(props.get("ipv4.dns")).split(",") if item.strip()]
+    try:
+        dns_priority = int(first(props.get("ipv4.dns-priority"), "0") or 0)
+    except ValueError:
+        dns_priority = 0
     profile = {
         "uuid": uuid,
         "name": name,
@@ -294,8 +386,10 @@ def build_profile(name: str, uuid: str, iface: str, props: dict) -> dict:
         "neverDefault": never_default,
         "metric": int(first(props.get("ipv4.route-metric"), "-1") or -1),
         "routes": route_list,
-        "dns": [item for item in first(props.get("ipv4.dns")).split(",") if item.strip()],
+        "dns": actual_dns,
+        "dnsAll": dns_priority < 0,
         "dnsSearch": [item for item in first(props.get("ipv4.dns-search")).split(",") if item.strip()],
+        "priority": "",
         "autoconnect": first(props.get("connection.autoconnect"), "yes") == "yes",
     }
     meta = load_meta().get(uuid)
@@ -304,6 +398,16 @@ def build_profile(name: str, uuid: str, iface: str, props: dict) -> dict:
             profile["mode"] = meta["mode"]
         if meta.get("gateway"):
             profile["gateway"] = meta["gateway"]
+        if meta.get("priority"):
+            profile["priority"] = meta["priority"]
+        if "dns" in meta:
+            profile["dns"] = list(meta["dns"])
+        if "dnsAll" in meta:
+            profile["dnsAll"] = bool(meta["dnsAll"])
+    if not profile["priority"] and profile["mode"] == "split":
+        profile["priority"] = "ethernet" if not never_default else "wifi"
+    # True when another tool (omarchy dns) rewrote the profile's DNS servers.
+    profile["dnsDrift"] = bool(meta and "dns" in meta and sorted(actual_dns) != sorted(profile["dns"]))
     profile["intendedGateway"] = profile["gateway"]
     return profile
 
@@ -356,6 +460,7 @@ def interfaces() -> list[dict]:
                     "ipv4.route-metric",
                     "ipv4.routes",
                     "ipv4.dns",
+                    "ipv4.dns-priority",
                     "ipv4.dns-search",
                     "connection.autoconnect",
                 ],
@@ -415,6 +520,7 @@ def profiles() -> list[dict]:
                 "ipv4.route-metric",
                 "ipv4.routes",
                 "ipv4.dns",
+                "ipv4.dns-priority",
                 "ipv4.dns-search",
                 "connection.autoconnect",
             ],
@@ -479,10 +585,25 @@ def probes(derived: dict | None = None) -> dict:
 # --------------------------------------------------------------------- snapshot
 
 
-def snapshot(light: bool = False) -> dict:
+def snapshot(light: bool = False, heal: bool = False) -> dict:
     route_rows = routes()
     default = primary_default(route_rows)
     devices = interfaces()
+    if heal:
+        # Another tool (`omarchy dns`) rewrites ipv4.dns on every profile. Put
+        # a Splitwire profile's saved DNS back when it has drifted, so a
+        # replug, a theme switch or a DNS-provider change cannot silently
+        # leave the engagement resolver unset.
+        meta = load_meta()
+        for device in devices:
+            if not device.get("connected"):
+                continue
+            profile = device.get("profile") or {}
+            entry = meta.get(profile.get("uuid", ""), {})
+            if entry.get("dns") and not entry.get("dnsAll"):
+                repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"])
+            elif entry.get("dns"):
+                repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"])
     name_ok, name_out, _ = nm("-t", "-f", "HOSTNAME", "general")
     _, version_out, _ = nm("--version")
     version_match = re.search(r"version\s+(\S+)", version_out or "")
@@ -538,6 +659,7 @@ def snapshot(light: bool = False) -> dict:
         "routes": route_rows,
         "default": default,
         "dns": {"servers": servers},
+        "systemDnsOverride": system_dns_override(),
         "rollback": rollback,
         "reach": {"internet": None, "dns": None, "gateway": None} if light else probes(),
     }
@@ -566,6 +688,10 @@ def infer_prefix(ip: ipaddress.IPv4Address, gateway: ipaddress.IPv4Address | Non
                 break
         return {1: 8, 2: 16, 3: 24, 4: 32}.get(same, 24)
     return 24
+
+
+def derived_search_marker(domains: list[str]) -> str:
+    return " ".join(domains)
 
 
 def split_list(raw: str) -> list[str]:
@@ -744,12 +870,40 @@ def validate_spec(spec: dict, snap: dict) -> dict:
             errors.append(f"'{domain}' is not a valid DNS search domain.")
         else:
             dns_search.append(domain)
+    priority = (spec.get("priority") or "wifi").strip().lower()
+    if priority not in ("wifi", "ethernet"):
+        errors.append("Route priority must be 'wifi' or 'ethernet'.")
+        priority = "wifi"
+    dns_all = bool(spec.get("dns_all"))
+
     if mode == "dhcp" and spec.get("ignore_auto_dns") and not dns_servers:
         warnings.append("Ignore automatic DNS is on but no manual DNS server was given; name resolution may break.")
+    if dns_servers:
+        if snap.get("systemDnsOverride"):
+            warnings.append(
+                "Omarchy's system-wide DNS (a NetworkManager global-dns override) replaces every "
+                "profile's DNS on this machine, so the server above is saved but unused. Hand DNS "
+                "back to the connections to make per-profile DNS work."
+            )
+        elif not dns_all:
+            routed = " ~." in f" {derived_search_marker(dns_search)}" or bool(dns_search)
+            if not routed:
+                warnings.append(
+                    "NetworkManager only registers a DNS server it can route to a domain. Add a search "
+                    "domain, or turn on 'Use this DNS for all lookups', or the server stays unused."
+                )
 
-    never_default = mode in ("split", "isolated") or (mode == "dhcp" and bool(spec.get("no_default")))
+    if mode == "split":
+        never_default = priority != "ethernet"
+    elif mode == "isolated":
+        never_default = True
+    elif mode == "dhcp":
+        never_default = bool(spec.get("no_default"))
+    else:
+        never_default = False
     method = "auto" if mode == "dhcp" else "manual"
-    default_metric = 100 if mode in ("internet", "dhcp") else 700
+    takes_default = mode == "internet" or (mode == "split" and priority == "ethernet")
+    default_metric = 100 if takes_default or mode == "dhcp" else 700
     try:
         metric = int(spec.get("metric") if spec.get("metric") is not None else default_metric)
     except (TypeError, ValueError):
@@ -785,13 +939,13 @@ def validate_spec(spec: dict, snap: dict) -> dict:
             notes.append(f"Active connection '{active}' will be replaced on {iface}.")
 
     current_default = snap.get("default") or {}
-    if mode == "internet":
+    if takes_default:
         if current_default.get("dev") and current_default.get("dev") != iface:
             warnings.append(
                 f"The default route will move from {current_default['dev']} to {iface} ({gateway}). "
                 "Internet reachability will follow the cable."
             )
-    if mode in ("split", "isolated"):
+    elif mode in ("split", "isolated"):
         if current_default.get("dev") == iface:
             warnings.append(
                 f"{iface} currently owns the default route; this mode removes it, so internet "
@@ -799,20 +953,20 @@ def validate_spec(spec: dict, snap: dict) -> dict:
             )
         elif not current_default.get("dev"):
             warnings.append("No other default route exists; internet will be unreachable in this mode.")
-        if current_default.get("dev") and current_default.get("dev") != iface:
-            other_dev = current_default["dev"]
-            for row in snap.get("routes", []):
-                if row.get("dev") == other_dev and row.get("dst") != "default" and row.get("scope") == "link":
-                    try:
-                        other_subnet = ipaddress.ip_network(row["dst"], strict=False)
-                    except ValueError:
-                        continue
-                    for route_net, _ in route_entries:
-                        if route_net.overlaps(other_subnet) and route_net != other_subnet:
-                            warnings.append(
-                                f"Route {route_net} overlaps {other_dev}'s subnet {other_subnet}; "
-                                "traffic to that range may stop using the internet link."
-                            )
+    if mode == "split" and current_default.get("dev") and current_default.get("dev") != iface:
+        other_dev = current_default["dev"]
+        for row in snap.get("routes", []):
+            if row.get("dev") == other_dev and row.get("dst") != "default" and row.get("scope") == "link":
+                try:
+                    other_subnet = ipaddress.ip_network(row["dst"], strict=False)
+                except ValueError:
+                    continue
+                for route_net, _ in route_entries:
+                    if route_net.overlaps(other_subnet) and route_net != other_subnet:
+                        warnings.append(
+                            f"Route {route_net} overlaps {other_dev}'s subnet {other_subnet}; "
+                            "traffic to that range may stop using the internet link."
+                        )
 
     network_label = ""
     usable_first = ""
@@ -841,6 +995,12 @@ def validate_spec(spec: dict, snap: dict) -> dict:
         "routes": [f"{route_net} {next_hop}" for route_net, next_hop in route_entries],
         "dns": dns_servers,
         "dnsSearch": dns_search,
+        "dnsAll": dns_all,
+        # `~.` is resolved's routing domain for "every query". NetworkManager
+        # forwards it, which is what makes a never-default link's DNS usable
+        # for all lookups without touching system files or polkit.
+        "dnsSearchEffective": (dns_search + (["~."] if dns_all else [])),
+        "priority": priority if mode == "split" else "",
         "neverDefault": never_default,
         "metric": metric,
         "autoconnect": bool(spec.get("autoconnect", True)),
@@ -876,6 +1036,14 @@ def build_plan(derived: dict) -> list[dict]:
     if derived["neverDefault"]:
         steps.append(
             {"action": "route", "title": "Keep Wi-Fi as the default route", "detail": "Profile never claims 0.0.0.0/0"}
+        )
+    elif derived["mode"] == "internet" or (derived["mode"] == "split" and derived.get("priority") == "ethernet"):
+        steps.append(
+            {
+                "action": "route",
+                "title": f"Make {derived['iface']} the default route",
+                "detail": f"default via {derived['gateway']} · metric {derived['metric']}",
+            }
         )
     if derived["routes"]:
         steps.append(
@@ -915,6 +1083,8 @@ SETTING_FIELDS = [
     "ipv4.route-metric",
     "ipv4.routes",
     "ipv4.dns",
+    "ipv4.dns-priority",
+    "ipv6.dns-priority",
     "ipv4.dns-search",
     "ipv4.ignore-auto-dns",
     "ipv6.method",
@@ -1023,7 +1193,9 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
         ("ipv4.method", derived["method"]),
         ("ipv4.route-metric", str(derived["metric"])),
         ("ipv4.dns", ",".join(derived["dns"])),
-        ("ipv4.dns-search", ",".join(derived["dnsSearch"])),
+        ("ipv4.dns-search", ",".join(derived.get("dnsSearchEffective") or derived["dnsSearch"])),
+        ("ipv4.dns-priority", "-10" if derived["dns"] and derived["dnsAll"] else "0"),
+        ("ipv6.dns-priority", "-10" if derived["dns"] and derived["dnsAll"] else "0"),
         ("ipv4.ignore-auto-dns", "yes" if derived["ignoreAutoDns"] else "no"),
         ("ipv6.method", derived["ipv6"]),
     ]
@@ -1031,9 +1203,17 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
         settings.append(("ipv4.addresses", derived["address"]))
         # never-default and a gateway are contradictory in NetworkManager:
         # writing a gateway clears never-default, and never-default drops the
-        # gateway. Split mode needs the gateway only to build its routes, so
-        # it is stored here, not in the profile.
-        settings.append(("ipv4.gateway", derived["gateway"] if derived["mode"] == "internet" else ""))
+        # gateway. Split+Wi-Fi needs the gateway only to build its routes, so it
+        # is stored in Splitwire's metadata; Split+Ethernet and Internet want
+        # the default route and therefore the real gateway.
+        settings.append(
+            (
+                "ipv4.gateway",
+                derived["gateway"]
+                if derived["mode"] == "internet" or (derived["mode"] == "split" and derived.get("priority") == "ethernet")
+                else "",
+            )
+        )
     else:
         settings.append(("ipv4.addresses", ""))
         settings.append(("ipv4.gateway", ""))
@@ -1058,8 +1238,10 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
             step(1, plan[1], "error", err)
             return {**result, "ok": False, "errors": [f"Route {route}: {err}"], "steps": ordered_steps()}
     code, uuid_out, _ = nm("-g", "connection.uuid", "connection", "show", profile_name)
+    profile_uuid = ""
     if code == 0 and uuid_out.strip():
-        save_meta(profile_name, uuid_out.strip(), iface, derived)
+        profile_uuid = uuid_out.strip()
+        save_meta(profile_name, profile_uuid, iface, derived)
     step(1, plan[1], "ok", "Profile written")
 
     # retire other splitwire profiles on the same port so a replug is deterministic
@@ -1087,7 +1269,11 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
         if entry["action"] in ("route", "routes", "dns"):
             detail = entry["detail"]
             if entry["action"] == "route":
-                detail = "ipv4.never-default=yes"
+                detail = (
+                    "ipv4.never-default=yes"
+                    if derived["neverDefault"]
+                    else f"ipv4.gateway={derived['gateway']}, metric {derived['metric']}"
+                )
             elif entry["action"] == "routes":
                 detail = ", ".join(derived["routes"])
             elif entry["action"] == "dns":
@@ -1126,11 +1312,27 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
     else:
         step(activate_index, activate_plan or plan[-2], "ok", "Saved without activating")
 
+    # `omarchy dns` walks every profile on the machine and can rewrite ours
+    # between the modify above and activation; make sure the profile still
+    # carries the servers we were asked for.
+    if derived["dns"] and profile_uuid:
+        repair_profile_dns(profile_name, derived["dns"], iface)
+
+    if derived["dns"] and not pending:
+        registered = link_dns_servers(iface)
+        if not registered:
+            result["warnings"].append(
+                "The DNS server is on the profile, but NetworkManager did not hand it to the resolver "
+                "(it only registers a server it can route to a domain)."
+            )
+
     # 4. verify --------------------------------------------------------------
     step(verify_index, plan[-1], "running")
     verify = verify_state(derived, snap, pending)
-    if verify.get("address") and verify.get("neverDefaultOk", True):
+    if verify.get("address") and verify.get("neverDefaultOk", True) and verify.get("defaultOk", True):
         step(verify_index, plan[-1], "ok", verify_summary(verify))
+    elif not verify.get("defaultOk", True):
+        step(verify_index, plan[-1], "warn", f"{iface} did not take the default route")
     elif not verify.get("neverDefaultOk", True):
         step(
             verify_index,
@@ -1159,6 +1361,8 @@ def apply_spec(spec: dict, progress: bool = False) -> dict:
 
 def verify_summary(verify: dict) -> str:
     parts = [f"default route: {verify.get('default') or 'none'}"]
+    if not verify.get("defaultOk", True):
+        parts.append("cable did not take the default route")
     if not verify.get("neverDefaultOk", True):
         parts.append("default route still on the cable")
     if verify.get("gateway") is True:
@@ -1191,17 +1395,25 @@ def verify_state(derived: dict, snap: dict, pending: bool = False) -> dict:
 
     route_rows = routes()
     default = primary_default(route_rows)
+    default_dev = (default or {}).get("dev") or ""
+    takes_default = derived["mode"] == "internet" or (derived["mode"] == "split" and derived.get("priority") == "ethernet")
     verify = {
         "address": bool(expected and expected in addresses),
         "addresses": addresses,
-        "default": (default or {}).get("dev") or "",
+        "default": default_dev,
         "defaultGateway": (default or {}).get("gateway") or "",
-        "neverDefaultOk": ((default or {}).get("dev") or "") != iface if derived["neverDefault"] else True,
+        "neverDefaultOk": default_dev != iface if derived["neverDefault"] else True,
+        "defaultOk": default_dev == iface if takes_default else True,
         "pending": pending,
         "routes": [],
         "gateway": None,
         "internet": None,
         "dns": None,
+        "dnsOk": (
+            sorted(link_dns_servers(iface)) == sorted(derived["dns"])
+            if derived["dns"] and not pending
+            else None
+        ),
     }
     configured = {route.split()[0] for route in derived["routes"]}
     for cidr in configured:
@@ -1321,7 +1533,7 @@ def cmd_activate(args) -> int:
     name = (args.name or "").strip()
     if not name.startswith(PROFILE_PREFIX):
         return fail(f"Refusing to activate '{name}': not a Splitwire profile.", 2)
-    props = nm_show("connection", name, ["connection.interface-name", "connection.autoconnect"])
+    props = nm_show("connection", name, ["connection.interface-name", "connection.autoconnect", "connection.uuid"])
     if not props:
         return fail(f"Profile {name} was not found.")
 
@@ -1351,8 +1563,37 @@ def cmd_activate(args) -> int:
         else:
             return fail(err or "Could not activate the profile.")
 
+    entry = load_meta().get(first(props.get("connection.uuid"))) or {}
+    if iface and entry.get("dns"):
+        repair_profile_dns(name, entry["dns"], iface)
+
     log({"action": "activate", "profile": name, "ok": True, "pending": pending})
     out({"ok": True, "activated": True, "pending": pending, "profile": name})
+    return 0
+
+
+# ---------------------------------------------------------------- dns handoff
+
+
+def cmd_dns_handoff(args) -> int:
+    ok, message = hand_dns_to_profiles()
+    if not ok:
+        return fail(message)
+    # `omarchy dns DHCP` clears ipv4.dns on every profile it touches; put the
+    # active Splitwire profiles back the way they were saved.
+    meta = load_meta()
+    repaired: list[str] = []
+    for device in interfaces():
+        profile = device.get("profile") or {}
+        entry = meta.get(profile.get("uuid", "")) or {}
+        if entry.get("dns") and not entry.get("dnsAll"):
+            if repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"]):
+                repaired.append(profile.get("name", ""))
+        elif entry.get("dns"):
+            if repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"]):
+                repaired.append(profile.get("name", ""))
+    log({"action": "dns-handoff", "ok": True, "repaired": repaired})
+    out({"ok": True, "message": message, "repaired": repaired})
     return 0
 
 
@@ -1464,10 +1705,45 @@ def cmd_doctor(args) -> int:
                 ("carried by " + name) if present else "not in the kernel routing table",
             )
 
+    if snap.get("systemDnsOverride"):
+        add(
+            "dns-override",
+            "System DNS",
+            "warn",
+            "Omarchy sets a global DNS; every profile's own DNS is ignored",
+            "Run `./bin/splitwire dns-handoff`, or use the panel's Hand DNS back button.",
+        )
     if snap.get("dns", {}).get("servers"):
         add("dns", "DNS", "ok", ", ".join(snap["dns"]["servers"]))
     else:
         add("dns", "DNS", "warn", "No DNS servers are configured", "Set a DNS server in the profile.")
+
+    meta = load_meta()
+    for device in snap.get("interfaces", []):
+        if not device.get("connected"):
+            continue
+        profile = device.get("profile") or {}
+        entry = meta.get(profile.get("uuid", "")) or {}
+        if not entry.get("dns"):
+            continue
+        actual = profile_dns(profile.get("name", ""))
+        if sorted(actual) != sorted(entry["dns"]):
+            add(
+                "dns-drift-" + profile.get("name", ""),
+                "Saved DNS",
+                "warn",
+                f"{profile.get('name', '')} has {', '.join(actual) or 'none'} but was saved with "
+                f"{', '.join(entry['dns'])}",
+                "Another tool (omarchy dns) rewrote it. Apply the profile, or wait for the panel's repair.",
+            )
+        else:
+            add(
+                "dns-saved-" + profile.get("name", ""),
+                "Saved DNS",
+                "ok",
+                f"{profile.get('name', '')} · {', '.join(entry['dns'])}"
+                + (" · all lookups" if entry.get("dnsAll") else ""),
+            )
 
     ok = all(check["status"] != "error" for check in checks)
     out({"ok": ok, "checks": checks, "snapshot": snap})
@@ -1482,6 +1758,8 @@ def add_spec_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mode", default="split", choices=MODES)
     parser.add_argument("--address", default="", help="IPv4 address, with or without /prefix")
     parser.add_argument("--prefix", default="auto", help="Prefix length when the address has none (default: auto)")
+    parser.add_argument("--priority", default="wifi", choices=("wifi", "ethernet"),
+                        help="Split mode: which interface keeps the default route (default: wifi)")
     parser.add_argument("--gateway", default="")
     parser.add_argument("--routes", default="", help="Comma separated CIDRs, optionally 'CIDR next-hop'")
     parser.add_argument("--dns", default="", help="Comma separated DNS servers")
@@ -1492,6 +1770,8 @@ def add_spec_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mtu", default=None)
     parser.add_argument("--no-default", dest="no_default", action="store_true", help="DHCP without taking the default route")
     parser.add_argument("--ignore-auto-dns", dest="ignore_auto_dns", action="store_true")
+    parser.add_argument("--dns-all", dest="dns_all", action="store_true",
+                        help="Use this profile's DNS for all lookups on its link")
     parser.add_argument("--no-autoconnect", dest="autoconnect", action="store_false")
     parser.add_argument("--no-activate", dest="activate", action="store_false")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -1506,6 +1786,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_snap = sub.add_parser("snapshot", help="Print live interfaces, profiles, routes and DNS as JSON")
     p_snap.add_argument("--light", action="store_true", help="Skip reachability probes")
+    p_snap.add_argument("--heal", action="store_true", help="Re-pin the active profile's DNS in resolved")
 
     p_check = sub.add_parser("check", help="Validate a configuration without changing anything")
     add_spec_arguments(p_check)
@@ -1526,13 +1807,18 @@ def main(argv: list[str] | None = None) -> int:
     p_down = sub.add_parser("down", help="Disconnect an interface")
     p_down.add_argument("--iface", default="")
 
+    p_handoff = sub.add_parser(
+        "dns-handoff", help="Hand DNS back to the connections when Omarchy sets a global DNS"
+    )
+    p_handoff.add_argument("--progress", action="store_true")
+
     p_doctor = sub.add_parser("doctor", help="Run diagnostics")
 
     args = parser.parse_args(argv)
 
     try:
         if args.command == "snapshot":
-            out(snapshot(light=args.light))
+            out(snapshot(light=args.light, heal=args.heal))
             return 0
 
         if args.command == "check":
@@ -1586,6 +1872,9 @@ def main(argv: list[str] | None = None) -> int:
             code, _, err = nm("device", "disconnect", iface, timeout=20)
             out({"ok": code == 0, "errors": [] if code == 0 else [err], "iface": iface})
             return 0 if code == 0 else 1
+
+        if args.command == "dns-handoff":
+            return cmd_dns_handoff(args)
 
         if args.command == "doctor":
             return cmd_doctor(args)

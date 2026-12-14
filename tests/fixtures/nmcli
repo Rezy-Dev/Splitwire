@@ -66,7 +66,7 @@ if args[:2] == ["-m", "multiline"] and "connection" in args and "show" in args:
         die(f"Error: unknown connection '{name}'.")
     out(
         f"connection.id:                          {name}\n"
-        "connection.uuid:                        uuid-managed\n"
+        f"connection.uuid:                        uuid-{name.replace('splitwire/', '')}\n"
         "connection.interface-name:              enp7s0\n"
         "connection.autoconnect:                 yes\n"
         "connection.autoconnect-priority:        0\n"
@@ -77,6 +77,7 @@ if args[:2] == ["-m", "multiline"] and "connection" in args and "show" in args:
         "ipv4.route-metric:                      -1\n"
         "ipv4.routes:                            --\n"
         "ipv4.dns:                               --\n"
+        "ipv4.dns-priority:                      0\n"
         "ipv4.dns-search:                        --\n"
         "ipv4.ignore-auto-dns:                   no\n"
         "ipv6.method:                            auto\n"
@@ -84,7 +85,8 @@ if args[:2] == ["-m", "multiline"] and "connection" in args and "show" in args:
     )
 
 if args[:2] == ["-g", "connection.uuid"]:
-    out("uuid-managed\n")
+    name = args[-1]
+    out(("uuid-" + name.replace("splitwire/", "")) + "\n")
 
 if args[:2] == ["connection", "add"]:
     out("Connection 'splitwire/test' successfully added.\n")
@@ -97,6 +99,9 @@ if args[:2] == ["connection", "up"]:
 
 if args[:2] == ["connection", "delete"]:
     out("Connection deleted.\n")
+
+if args[:2] == ["device", "reapply"]:
+    out("Device successfully reapplied.\n")
 
 if args[:2] == ["device", "disconnect"]:
     out("Device disconnected.\n")

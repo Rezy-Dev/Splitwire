@@ -43,6 +43,11 @@ Panel {
     function switchProfile(name: string) { root.switchProfile(name) }
     function deleteProfile(name: string) { root.deleteProfile(name) }
     function loadProfile(name: string) { root.loadProfile(name) }
+    function handOffDns() { root.handOffDns() }
+    function setPriority(which: string) {
+      root.routePriority = String(which) === "ethernet" ? "ethernet" : "wifi"
+      root.markEdited()
+    }
   }
 
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/+$/, ""))
@@ -63,6 +68,9 @@ Panel {
   property string gateway: ""
   property string routes: ""
   property string dns: ""
+  property string dnsSearch: ""
+  property string routePriority: "wifi"
+  property bool dnsAll: true
   property string profileLabel: ""
   property string loadedProfileName: ""
   property string switchingProfile: ""
@@ -87,6 +95,7 @@ Panel {
   property string notice: ""
   property bool noticeError: false
   property bool confirmDown: false
+  property bool handingOffDns: false
 
   // --------------------------------------------------------------- live data
 
@@ -187,11 +196,42 @@ Panel {
     return strings.t("hint.subnet").arg(subnet.first).arg(subnet.last)
   }
 
+  readonly property bool dnsSet: dns.trim() !== ""
+  readonly property string priorityHint: routePriority === "ethernet"
+    ? strings.t("hint.priorityEthernet")
+    : strings.t("hint.priorityWifi")
+  readonly property bool dnsOverrideActive: snap.systemDnsOverride === true
+  readonly property string dnsProblem: {
+    if (!dnsSet) return ""
+    if (dnsOverrideActive) return strings.t("problem.dnsOverride")
+    if (!dnsAll && dnsSearch.trim() === "") return strings.t("problem.dnsNoDomain")
+    return ""
+  }
+  readonly property string dnsFieldHint: {
+    if (shownProfile && shownProfile.dnsDrift && !formDirty) return strings.t("hint.dnsDrift")
+    return ""
+  }
+  readonly property string dnsToggleHint: {
+    if (!dnsSet) return ""
+    if (dnsOverrideActive) return dnsAll ? strings.t("hint.dnsAllBlocked") : strings.t("hint.dnsOverride")
+    if (dnsAll) return strings.t("hint.dnsAll")
+    if (dnsSearch.trim() !== "") return strings.t("hint.dnsDomain").arg(dnsSearch.trim())
+    return strings.t("hint.dnsNoDomain")
+  }
+
   readonly property string validationLine: {
     if (!selectedDevice) return strings.t("status.noInterface")
     if (checking) return strings.t("status.checking")
     if (checkErrors.length > 0) return checkErrors[0]
-    if (checkWarnings.length > 0) return checkWarnings[0]
+    if (checkWarnings.length > 0) {
+      // The DNS block already carries the override/no-domain explanation and
+      // its fix button; repeating it under the buttons is noise.
+      for (var i = 0; i < checkWarnings.length; i++) {
+        var warning = String(checkWarnings[i])
+        if (root.dnsProblem !== "" && (warning.indexOf("global-dns") >= 0 || warning.indexOf("system-wide DNS") >= 0 || warning.indexOf("route to a domain") >= 0)) continue
+        return warning
+      }
+    }
     if (!checkReady) return needsAddress && address.trim() === "" ? strings.t("status.noAddress") : ""
     if (mode === "split" || mode === "isolated") return strings.t("status.readySplit")
     if (mode === "internet") return strings.t("status.readyInternet")
@@ -293,7 +333,7 @@ Panel {
       return
     }
     scanning = !silent
-    scanHelper.start([helperPath, "snapshot", "--light"])
+    scanHelper.start([helperPath, "snapshot", "--light", "--heal"])
   }
 
   function ensureInterface() {
@@ -334,6 +374,9 @@ Panel {
       gateway = profile.gateway || ""
       routes = (profile.routes || []).map(function(route) { return String(route).split(" ")[0] }).join(", ")
       dns = (profile.dns || []).join(", ")
+      dnsSearch = (profile.dnsSearch || []).filter(function(domain) { return domain !== "~." }).join(" ")
+      routePriority = profile.priority === "ethernet" ? "ethernet" : "wifi"
+      dnsAll = profile.dnsAll === true
       profileLabel = String(profile.name || "").replace(/^splitwire\//, "")
       autoconnect = profile.autoconnect !== false
       noDefault = profile.mode === "dhcp" && profile.neverDefault === true
@@ -344,6 +387,9 @@ Panel {
     address = device.ipv4 && device.ipv4.length > 0 ? device.ipv4[0] : ""
     gateway = device.gateways && device.gateways.length > 0 ? device.gateways[0] : ""
     dns = (device.dns || []).join(", ")
+    dnsSearch = ""
+    routePriority = "wifi"
+    dnsAll = true
     profileLabel = String(device.name || "")
   }
 
@@ -402,8 +448,15 @@ Panel {
     } else if (noDefault) {
       args.push("--no-default")
     }
-    if (mode === "split" && routes.trim() !== "") args.push("--routes", routes.trim())
-    if (dns.trim() !== "") args.push("--dns", dns.trim())
+    if (mode === "split") {
+      args.push("--priority", routePriority === "ethernet" ? "ethernet" : "wifi")
+      if (routes.trim() !== "") args.push("--routes", routes.trim())
+    }
+    if (dns.trim() !== "") {
+      args.push("--dns", dns.trim())
+      if (dnsAll) args.push("--dns-all")
+      if (dnsSearch.trim() !== "") args.push("--dns-search", dnsSearch.trim())
+    }
     if (profileLabel.trim() !== "") args.push("--name", profileLabel.trim())
     if (!autoconnect) args.push("--no-autoconnect")
     if (disableIpv6) args.push("--ipv6", "disabled")
@@ -466,6 +519,12 @@ Panel {
     noticeError = false
     phase = "applying"
     applyHelper.start([helperPath, "apply"].concat(specArgs()).concat(["--progress"]))
+  }
+
+  function handOffDns() {
+    if (handingOffDns || busy) return
+    handingOffDns = true
+    handoffHelper.start([helperPath, "dns-handoff"])
   }
 
   function beginRestore() {
@@ -648,6 +707,24 @@ Panel {
   }
 
   Helper {
+    id: handoffHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.handingOffDns = false
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok) {
+        root.showNotice(strings.t("notice.dnsHandedOff"), false)
+        root.refresh()
+        root.runCheck()
+      } else {
+        root.showNotice(
+          payload && payload.errors && payload.errors.length > 0 ? payload.errors[0] : (stderr || strings.t("notice.failed")),
+          true
+        )
+      }
+    }
+  }
+
+  Helper {
     id: downHelper
     onFinished: function(exitCode, stdout, stderr) {
       var payload = root.lastJson(stdout)
@@ -768,7 +845,13 @@ Panel {
               id: modePill
               anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: root.shownProfile ? Model.modeLabel(root.shownProfile.mode) : Model.modeLabel(root.mode)
+              text: {
+                var label = Model.modeLabel(root.mode)
+                if (root.mode === "split") {
+                  label += " · " + (root.routePriority === "ethernet" ? strings.t("priority.ethernet") : strings.t("priority.wifi"))
+                }
+                return label
+              }
               color: Commons.Color.accent
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
@@ -972,10 +1055,13 @@ Panel {
                   Text {
                     textFormat: Text.PlainText
                     text: {
-                      var label = Model.modeLabel(modelData.mode)
-                      if (modelData.address) label += " · " + modelData.address
-                      else if (modelData.mode === "dhcp") label += " · " + strings.t("label.lease")
-                      return label
+                      var bits = [Model.modeLabel(modelData.mode)]
+                      if (modelData.mode === "split") {
+                        bits.push(modelData.priority === "ethernet" ? strings.t("priority.ethernet") : strings.t("priority.wifi"))
+                      }
+                      if (modelData.address) bits.push(modelData.address)
+                      else if (modelData.mode === "dhcp") bits.push(strings.t("label.lease"))
+                      return bits.join(" · ")
                     }
                     color: Commons.Color.muted
                     font.family: Style.font.family
@@ -1134,6 +1220,66 @@ Panel {
             }
           }
 
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.spacing.xxs
+            visible: root.mode === "split"
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.spacing.md
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("label.priority")
+                color: Qt.darker(Commons.Color.popups.text, 1.45)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                Layout.preferredWidth: Style.space(84)
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: strings.t("priority.wifi")
+                iconText: "\u{F05A9}"
+                selected: root.routePriority === "wifi"
+                bordered: true
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: {
+                  root.routePriority = "wifi"
+                  root.markEdited()
+                }
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: strings.t("priority.ethernet")
+                iconText: "\u{F0200}"
+                selected: root.routePriority === "ethernet"
+                bordered: true
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: {
+                  root.routePriority = "ethernet"
+                  root.markEdited()
+                }
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              Layout.leftMargin: Style.space(84) + Style.spacing.md
+              textFormat: Text.PlainText
+              text: root.priorityHint
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+          }
+
           Field {
             Layout.fillWidth: true
             visible: root.mode === "split"
@@ -1154,10 +1300,110 @@ Panel {
             label: strings.t("label.dns")
             placeholder: strings.t("placeholder.dns")
             value: root.dns
+            hint: root.dnsFieldHint
             foreground: Commons.Color.popups.text
             onEdited: {
               root.dns = text
               root.markEdited()
+            }
+          }
+
+          Field {
+            Layout.fillWidth: true
+            visible: root.dnsSet && !root.dnsAll
+            label: strings.t("label.search")
+            placeholder: strings.t("placeholder.search")
+            value: root.dnsSearch
+            foreground: Commons.Color.popups.text
+            onEdited: {
+              root.dnsSearch = text
+              root.markEdited()
+            }
+          }
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.spacing.xxs
+            visible: root.dnsSet
+
+            Toggle {
+              Layout.fillWidth: true
+              label: strings.t("toggle.dnsAll")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.dnsAll
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: {
+                root.dnsAll = !root.dnsAll
+                root.markEdited()
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.dnsToggleHint
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+          }
+
+          Rectangle {
+            Layout.fillWidth: true
+            visible: root.dnsProblem !== ""
+            implicitHeight: dnsProblemRow.implicitHeight + Style.spacing.sm * 2
+            radius: Style.cornerRadius
+            color: Util.alpha(Commons.Color.warning, 0.10)
+            border.width: 1
+            border.color: Util.alpha(Commons.Color.warning, 0.32)
+
+            ColumnLayout {
+              id: dnsProblemRow
+              anchors.fill: parent
+              anchors.leftMargin: Style.spacing.controlPaddingX
+              anchors.rightMargin: Style.spacing.controlPaddingX
+              anchors.topMargin: Style.spacing.sm
+              anchors.bottomMargin: Style.spacing.sm
+              spacing: Style.spacing.xs
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.spacing.sm
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "\u{F0026}"
+                  color: Commons.Color.warning
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                  Layout.alignment: Qt.AlignTop
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  textFormat: Text.PlainText
+                  text: root.dnsProblem
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+              }
+
+              Button {
+                Layout.fillWidth: true
+                visible: root.dnsOverrideActive
+                text: root.handingOffDns ? strings.t("action.handingOff") : strings.t("action.handOff")
+                iconText: root.handingOffDns ? "\u{F0772}" : "\u{F062E}"
+                iconSpinning: root.handingOffDns
+                bordered: true
+                enabled: !root.busy && !root.handingOffDns
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: root.handOffDns()
+              }
             }
           }
 
@@ -1529,9 +1775,12 @@ Panel {
             Text {
               Layout.fillWidth: true
               textFormat: Text.PlainText
-              text: root.snap.dns && root.snap.dns.servers && root.snap.dns.servers.length > 0
-                ? root.snap.dns.servers.join(", ")
-                : strings.t("status.noDns")
+              text: {
+                var link = root.selectedDevice && root.selectedDevice.dns ? root.selectedDevice.dns : []
+                var system = root.snap.dns && root.snap.dns.servers ? root.snap.dns.servers : []
+                if (link.length > 0) return link.join(", ")
+                return system.length > 0 ? system.join(", ") : strings.t("status.noDns")
+              }
               color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
