@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "id": "rezydev.splitwire",
   "name": "Splitwire",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Rezy Dev",
   "license": "MIT",
   "homepage": "https://github.com/Rezy-Dev/Splitwire",
-  "description": "Dual-network control from the Omarchy bar: Wi-Fi keeps the internet while the ethernet cable carries internal routes, with static, DHCP and isolated modes.",
+  "description": "Dual-network control from the Omarchy bar: Wi-Fi keeps the internet while the ethernet cable carries internal routes, with static, DHCP and isolated modes, plus hidden Wi-Fi and Wi-Fi static IP settings.",
   "kinds": [
     "bar-widget"
   ],
@@ -28,7 +28,10 @@
       "dns",
       "subnet",
       "vapt",
-      "internal"
+      "internal",
+      "wifi",
+      "hidden wifi",
+      "wireless"
     ],
     "allowMultiple": false,
     "defaultSection": "right",

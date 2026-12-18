@@ -29,14 +29,14 @@ if command -v rsync >/dev/null 2>&1; then
   # makes it lose the widget until a restart; rsync keeps the directory alive.
   mkdir -p "$TARGET"
   rsync -a --delete --delete-excluded \
-    --exclude '.git' --exclude 'tests' --exclude '__pycache__' --exclude '*.pyc' \
+    --exclude '.git' --exclude 'tests' --exclude 'docs' --exclude '__pycache__' --exclude '*.pyc' \
     --exclude 'install.sh' --exclude 'update.sh' \
     "$HERE/" "$TARGET/"
 else
   rm -rf "$TARGET"
   mkdir -p "$TARGET"
   cp -r "$HERE/." "$TARGET/"
-  rm -rf "$TARGET/.git" "$TARGET/tests" "$TARGET/__pycache__" "$TARGET/install.sh" "$TARGET/update.sh"
+  rm -rf "$TARGET/.git" "$TARGET/tests" "$TARGET/docs" "$TARGET/__pycache__" "$TARGET/install.sh" "$TARGET/update.sh"
 fi
 
 chmod +x "$TARGET/bin/splitwire"

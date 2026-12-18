@@ -48,25 +48,90 @@ if args[:2] == ["-t", "-f"] and args[2] == "DEVICE,TYPE,STATE,CONNECTION":
 if args[:2] == ["-t", "-f"] and args[2] == "NAME,UUID,TYPE,DEVICE":
     out(
         "ew_wl_5:uuid-wifi:802-11-wireless:wlp0s20f3\n"
-        "Wired connection 1:uuid-eth:802-3-ethernet:\n"
+        "splitwire/wifi-demo:uuid-wifi-demo:802-11-wireless:\n"
+        + ("splitwire/fallback:uuid-fallback:802-3-ethernet:\n" if os.environ.get("FAKE_FALLBACK_PROFILE") == "1" else "")
+        + "Wired connection 1:uuid-eth:802-3-ethernet:\n"
         "tailscale0:uuid-tun:tun:tailscale0\n"
     )
 
+if args and args[0] == "--show-secrets":
+    args = args[1:]
 if args[:2] == ["-m", "multiline"] and "device" in args and "show" in args:
+    tether = os.environ.get("FAKE_USB_TETHER") == "1"
     out(
         "GENERAL.HWADDR:                         52:54:00:00:00:01\n"
-        "GENERAL.DRIVER:                         fake\n"
+        f"GENERAL.DRIVER:                         {'rndis_host' if tether else 'fake'}\n"
         "GENERAL.NM-MANAGED:                     yes\n"
-        "IP4.DNS[1]:                             10.10.10.53\n"
+        + ("GENERAL.METERED:                        yes (guessed)\n" if tether else "GENERAL.METERED:                        no\n")
+        + "IP4.DNS[1]:                             10.10.10.53\n"
+        "IP6.GATEWAY:                            fe80::1\n"
+        "IP6.DNS[1]:                             2001:db8::53\n"
     )
 
 if args[:2] == ["-m", "multiline"] and "connection" in args and "show" in args:
     name = args[-1]
+    if name == "ew_wl_5":
+        out(
+            f"connection.id:                          {name}\n"
+            "connection.uuid:                        uuid-ew_wl_5\n"
+            "connection.type:                        802-11-wireless\n"
+            "connection.interface-name:              wlp0s20f3\n"
+            "connection.autoconnect:                 yes\n"
+            "802-11-wireless.ssid:                   corp-wifi\n"
+            "ipv4.method:                            auto\n"
+            "ipv4.addresses:                         --\n"
+            "ipv4.gateway:                           192.168.1.254\n"
+            "ipv4.dns:                               192.168.1.1\n"
+            "ipv4.ignore-auto-dns:                   no\n"
+            "ipv6.method:                            auto\n"
+            "ipv6.gateway:                           --\n"
+            "ipv6.dns:                               2606:4700:4700::1111,2606:4700:4700::1001\n"
+            "ipv6.dns-search:                        --\n"
+            "ipv6.routes:                            --\n"
+            "ipv6.never-default:                     no\n"
+            "ipv6.route-metric:                      -1\n"
+            "802-11-wireless-security.key-mgmt:      wpa-psk\n"
+            "802-11-wireless-security.psk:           test-secret\n"
+        )
+    if name == "splitwire/fallback":
+        out(
+            "connection.id:                          splitwire/fallback\n"
+            "connection.uuid:                        uuid-fallback\n"
+            "connection.type:                        802-3-ethernet\n"
+            "connection.interface-name:              enp7s0\n"
+            "connection.autoconnect:                 yes\n"
+            "connection.autoconnect-priority:        0\n"
+            "ipv4.method:                            auto\n"
+            "ipv4.addresses:                         --\n"
+            "ipv4.gateway:                           --\n"
+            "ipv4.never-default:                     no\n"
+            "ipv4.route-metric:                      -1\n"
+            "ipv4.routes:                            --\n"
+            "ipv4.dns:                               --\n"
+            "ipv4.dns-priority:                      0\n"
+            "ipv4.dns-search:                        --\n"
+        )
+    if name == "splitwire/wifi-demo":
+        out(
+            "connection.id:                          splitwire/wifi-demo\n"
+            "connection.uuid:                        uuid-wifi-demo\n"
+            "connection.type:                        802-11-wireless\n"
+            "connection.interface-name:              wlp0s20f3\n"
+            "connection.autoconnect:                 yes\n"
+            "802-11-wireless.ssid:                   demo\n"
+            "802-11-wireless.hidden:                 yes\n"
+            "802-11-wireless-security.key-mgmt:      wpa-psk\n"
+            "ipv4.method:                            manual\n"
+            "ipv4.addresses:                         10.50.0.20/24\n"
+            "ipv4.gateway:                           10.50.0.1\n"
+            "ipv4.dns:                               10.50.0.53\n"
+        )
     if name.startswith("splitwire/") and os.environ.get("FAKE_EXISTING") != "1":
         die(f"Error: unknown connection '{name}'.")
     out(
         f"connection.id:                          {name}\n"
         f"connection.uuid:                        uuid-{name.replace('splitwire/', '')}\n"
+        "connection.type:                        802-3-ethernet\n"
         "connection.interface-name:              enp7s0\n"
         "connection.autoconnect:                 yes\n"
         "connection.autoconnect-priority:        0\n"
@@ -88,6 +153,25 @@ if args[:2] == ["-g", "connection.uuid"]:
     name = args[-1]
     out(("uuid-" + name.replace("splitwire/", "")) + "\n")
 
+if "device" in args and "wifi" in args and "list" in args:
+    out(
+        "*:corp-wifi:AA\\:BB\\:CC\\:00\\:00\\:01:82:WPA1 WPA2:36:5180 MHz:270 Mbit/s\n"
+        ":corp-guest:AA\\:BB\\:CC\\:00\\:00\\:02:64:WPA2:6:2437 MHz:130 Mbit/s\n"
+        ":lab-open:AA\\:BB\\:CC\\:00\\:00\\:03:48:--:149:5745 MHz:866 Mbit/s\n"
+        "::AA\\:BB\\:CC\\:00\\:00\\:04:55:WPA2:11:2462 MHz:130 Mbit/s\n"
+    )
+
+if args[:2] == ["connection", "edit"]:
+    out("")
+
+if args[:2] == ["radio", "wifi"]:
+    if len(args) > 2 and args[2] == "on":
+        default_file = os.environ.get("FAKE_DEFAULT_FILE")
+        if default_file:
+            open(default_file, "w").close()
+        out("")
+    out("disabled\n" if os.environ.get("FAKE_RADIO_DISABLED") == "1" else "enabled\n")
+
 if args[:2] == ["connection", "add"]:
     out("Connection 'splitwire/test' successfully added.\n")
 
@@ -95,6 +179,8 @@ if args[:2] == ["connection", "modify"]:
     out("Connection successfully modified.\n")
 
 if args[:2] == ["connection", "up"]:
+    if os.environ.get("FAKE_UP_ERROR"):
+        die(os.environ["FAKE_UP_ERROR"])
     out("Connection successfully activated.\n")
 
 if args[:2] == ["connection", "delete"]:

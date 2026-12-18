@@ -33,7 +33,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROFILE_PREFIX = "splitwire/"
 MODES = ("internet", "split", "isolated", "dhcp")
 
@@ -43,6 +43,7 @@ STATE_DIR = Path(
 )
 LOG_FILE = STATE_DIR / "helper.log"
 LAST_FILE = STATE_DIR / "last.json"
+WIFI_LAST_FILE = STATE_DIR / "last-wifi.json"
 META_FILE = STATE_DIR / "profiles.json"
 
 NMCLI = os.environ.get("SPLITWIRE_NMCLI") or shutil.which("nmcli") or "/usr/bin/nmcli"
@@ -74,9 +75,9 @@ def log(entry: dict) -> None:
         pass
 
 
-def run(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+def run(cmd: list[str], timeout: float = 10.0, input_text: str | None = None) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input_text)
         return proc.returncode, proc.stdout, proc.stderr.strip()
     except FileNotFoundError:
         return 127, "", f"{cmd[0]} not found"
@@ -114,9 +115,10 @@ def unescape_nm(value: str) -> str:
     return value.replace("\\:", ":").replace("\\\\", "\\")
 
 
-def nm_show(kind: str, name: str, fields: list[str]) -> dict[str, list[str]]:
+def nm_show(kind: str, name: str, fields: list[str], show_secrets: bool = False) -> dict[str, list[str]]:
     """Read selected properties with `nmcli -m multiline`, grouped by base name."""
-    code, stdout, _ = nm("-m", "multiline", "-f", ",".join(fields), kind, "show", name)
+    extra = ["--show-secrets"] if show_secrets else []
+    code, stdout, _ = nm(*extra, "-m", "multiline", "-f", ",".join(fields), kind, "show", name)
     if code != 0:
         return {}
     result: dict[str, list[str]] = {}
@@ -143,22 +145,92 @@ def read_int(path: Path) -> int | None:
         return None
 
 
+def parse_dns_servers(value: str) -> list[str]:
+    """Split a config DNS value into bare server addresses (drop DoT hints)."""
+    servers: list[str] = []
+    for token in re.split(r"[,\s]+", value.strip()):
+        item = token.strip()
+        if not item:
+            continue
+        item = item.split("#", 1)[0].strip()
+        item = re.sub(r"^dns\+(?:tls|udp)://", "", item)
+        if item.startswith("[") and item.endswith("]"):
+            item = item[1:-1]
+        if item and item not in servers:
+            servers.append(item)
+    return servers
+
+
+def networkmanager_dns_config() -> tuple[bool, list[str]]:
+    """Read NetworkManager's global-dns wildcard once: (override, servers)."""
+    conf_dir = Path(os.environ.get("SPLITWIRE_NM_CONF_DIR") or "/etc/NetworkManager/conf.d")
+    override = False
+    servers: list[str] = []
+    try:
+        paths = sorted(conf_dir.glob("*.conf"))
+    except OSError:
+        return override, servers
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        in_default = False
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("["):
+                in_default = stripped == "[global-dns-domain-*]"
+                if in_default:
+                    override = True
+                continue
+            if not in_default or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip() == "servers":
+                for server in parse_dns_servers(value):
+                    if server not in servers:
+                        servers.append(server)
+    return override, servers
+
+
 def system_dns_override() -> bool:
     """True when NetworkManager has a global-dns wildcard (omarchy dns does)."""
     forced = os.environ.get("SPLITWIRE_DNS_OVERRIDE")
     if forced in ("0", "1"):
         return forced == "1"
+    return networkmanager_dns_config()[0]
+
+
+def resolved_dns_servers() -> list[str]:
+    """Global servers configured for systemd-resolved."""
+    paths: list[Path] = [Path(os.environ.get("SPLITWIRE_RESOLVED_CONF") or "/etc/systemd/resolved.conf")]
+    drop_dir = Path(os.environ.get("SPLITWIRE_RESOLVED_CONF_DIR") or "/etc/systemd/resolved.conf.d")
     try:
-        for path in Path("/etc/NetworkManager/conf.d").glob("*.conf"):
-            try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if "[global-dns-domain-*]" in text:
-                return True
+        paths.extend(sorted(drop_dir.glob("*.conf")))
     except OSError:
         pass
-    return False
+    servers: list[str] = []
+    for path in paths:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        in_resolve = False
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("["):
+                in_resolve = stripped == "[Resolve]"
+                continue
+            if not in_resolve or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip() == "DNS":
+                servers = parse_dns_servers(value)
+    return servers
 
 
 def link_dns_servers(iface: str) -> list[str]:
@@ -206,24 +278,6 @@ def hand_dns_to_profiles() -> tuple[bool, str]:
     if code != 0:
         return False, err or "omarchy dns DHCP failed"
     return not system_dns_override(), "DNS handed back to the connections"
-
-
-def system_dns_override() -> bool:
-    """True when NetworkManager has a global-dns wildcard (omarchy dns does)."""
-    forced = os.environ.get("SPLITWIRE_DNS_OVERRIDE")
-    if forced in ("0", "1"):
-        return forced == "1"
-    try:
-        for path in Path("/etc/NetworkManager/conf.d").glob("*.conf"):
-            try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            if "[global-dns-domain-*]" in text:
-                return True
-    except OSError:
-        pass
-    return False
 
 
 # -------------------------------------------------------------------- topology
@@ -283,6 +337,26 @@ def ipv4_addresses(dev: str) -> list[str]:
     if code != 0:
         return []
     return re.findall(r"\binet\s+(\d+\.\d+\.\d+\.\d+/\d+)", stdout)
+
+
+def ipv6_addresses(dev: str) -> list[str]:
+    code, stdout, _ = run([IP, "-6", "-o", "addr", "show", "dev", dev])
+    if code != 0:
+        return []
+    return re.findall(r"\binet6\s+(\S+)", stdout)
+
+
+def ipv6_primary(addresses: list[str]) -> str:
+    """First global IPv6 address, or the first address when only link-local."""
+    for address in addresses:
+        first = address.split("/", 1)[0].split(":", 1)[0]
+        try:
+            value = int(first, 16)
+        except ValueError:
+            continue
+        if not (0xFE80 <= value <= 0xFEBF):
+            return address
+    return addresses[0] if addresses else ""
 
 
 def parse_routes_property(values: list[str]) -> list[str]:
@@ -412,11 +486,12 @@ def build_profile(name: str, uuid: str, iface: str, props: dict) -> dict:
     return profile
 
 
-def interfaces() -> list[dict]:
+def interfaces(route_rows: list[dict] | None = None) -> list[dict]:
     code, stdout, _ = nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
     if code != 0:
         return []
-    route_rows = routes()
+    if route_rows is None:
+        route_rows = routes()
     defaults = [row for row in route_rows if row["dst"] == "default"]
     result: list[dict] = []
     for line in stdout.splitlines():
@@ -437,7 +512,12 @@ def interfaces() -> list[dict]:
         if speed is not None and speed <= 0:
             speed = None
         addresses = ipv4_addresses(name)
-        general = nm_show("device", name, ["GENERAL.HWADDR", "GENERAL.DRIVER", "GENERAL.NM-MANAGED", "GENERAL.IP4-CONNECTIVITY", "IP4.DNS"])
+        addresses6 = ipv6_addresses(name)
+        general = nm_show(
+            "device",
+            name,
+            ["GENERAL.HWADDR", "GENERAL.DRIVER", "GENERAL.NM-MANAGED", "GENERAL.IP4-CONNECTIVITY", "GENERAL.METERED", "IP4.DNS", "IP6.GATEWAY", "IP6.DNS"],
+        )
         gateways = sorted(
             {
                 row["gateway"]
@@ -468,6 +548,10 @@ def interfaces() -> list[dict]:
             if props:
                 profile = build_profile(connection, first(props.get("connection.uuid")), name, props)
         managed = first(general.get("GENERAL.NM-MANAGED"), "yes") != "no"
+        driver = first(general.get("GENERAL.DRIVER"))
+        metered_raw = first(general.get("GENERAL.METERED"), "")
+        metered = metered_raw.lower().startswith("yes")
+        usb_tether = driver in ("rndis_host", "rndis_wlan")
         result.append(
             {
                 "name": name,
@@ -477,11 +561,17 @@ def interfaces() -> list[dict]:
                 "carrier": carrier,
                 "physical": (sysdir / "device").exists(),
                 "mac": first(general.get("GENERAL.HWADDR")),
-                "driver": first(general.get("GENERAL.DRIVER")),
+                "driver": driver,
+                "metered": metered,
+                "usbTether": usb_tether,
                 "mtu": read_int(sysdir / "mtu"),
                 "speed": speed,
                 "ipv4": addresses,
+                "ipv6": addresses6,
+                "ipv6Primary": ipv6_primary(addresses6),
                 "gateways": gateways,
+                "gateway6": first(general.get("IP6.GATEWAY"), ""),
+                "dns6": [item for item in general.get("IP6.DNS", []) if item],
                 "connection": connection,
                 "managed": managed,
                 "managedByNm": managed,
@@ -529,6 +619,1030 @@ def profiles() -> list[dict]:
         entry["active"] = parts[3] != ""
         managed.append(entry)
     return managed
+
+
+# ---------------------------------------------------------------------- wifi
+
+WIFI_SECURITY = ("wpa-psk", "sae", "none")
+
+
+def wifi_device_list() -> list[dict]:
+    code, stdout, _ = nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
+    if code != 0:
+        return []
+    devices: list[dict] = []
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 3 or parts[1] != "wifi":
+            continue
+        connection = parts[3] if len(parts) > 3 else ""
+        devices.append(
+            {
+                "name": parts[0],
+                "state": parts[2],
+                "connected": parts[2] == "connected",
+                "connection": "" if connection in ("", "--") else connection,
+            }
+        )
+    return devices
+
+
+def active_wifi_connection() -> tuple[str, str]:
+    code, stdout, _ = nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
+    if code != 0:
+        return "", ""
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) >= 4 and parts[1] == "wifi" and parts[2] == "connected" and parts[3]:
+            return parts[0], parts[3]
+    return "", ""
+
+
+WIFI_RESTORE_FIELDS = [
+    "connection.interface-name",
+    "connection.autoconnect",
+    "connection.autoconnect-priority",
+    "802-11-wireless.ssid",
+    "802-11-wireless.hidden",
+    "802-11-wireless-security.key-mgmt",
+    "ipv4.method",
+    "ipv4.addresses",
+    "ipv4.gateway",
+    "ipv4.route-metric",
+    "ipv4.dns",
+    "ipv4.dns-priority",
+    "ipv6.dns-priority",
+    "ipv4.dns-search",
+    "ipv4.ignore-auto-dns",
+    "ipv4.never-default",
+]
+
+
+def capture_wifi_profile(name: str) -> dict | None:
+    if not name:
+        return None
+    props = nm_show("connection", name, WIFI_RESTORE_FIELDS + ["ipv4.routes"])
+    return props or None
+
+
+def save_wifi_last(
+    action: str,
+    iface: str,
+    profile_name: str,
+    created: bool,
+    previous_profile: dict | None,
+    previous_active: str,
+    previous_iface: str,
+) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state = {
+        "version": VERSION,
+        "time": int(time.time()),
+        "action": action,
+        "iface": iface,
+        "profile": profile_name,
+        "created": created,
+        "previousProfile": previous_profile,
+        "previousActive": previous_active or "",
+        "previousIface": previous_iface or "",
+    }
+    tmp = WIFI_LAST_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, WIFI_LAST_FILE)
+
+
+def wifi_rollback_info() -> dict:
+    if not WIFI_LAST_FILE.exists():
+        return {"available": False}
+    try:
+        state = json.loads(WIFI_LAST_FILE.read_text(encoding="utf-8"))
+        return {
+            "available": True,
+            "action": state.get("action", ""),
+            "profile": state.get("profile", ""),
+            "iface": state.get("iface", ""),
+            "time": state.get("time"),
+        }
+    except (OSError, ValueError):
+        return {"available": True}
+
+
+def restore_wifi_profile_settings(name: str, previous: dict) -> tuple[bool, str]:
+    defaults = {
+        "connection.autoconnect": "yes",
+        "connection.autoconnect-priority": "0",
+        "802-11-wireless.hidden": "no",
+        "ipv4.method": "auto",
+        "ipv4.addresses": "",
+        "ipv4.gateway": "",
+        "ipv4.route-metric": "-1",
+        "ipv4.dns": "",
+        "ipv4.dns-priority": "0",
+        "ipv6.dns-priority": "0",
+        "ipv4.dns-search": "",
+        "ipv4.ignore-auto-dns": "no",
+        "ipv4.never-default": "no",
+    }
+    settings: list[tuple[str, str]] = []
+    for key in WIFI_RESTORE_FIELDS:
+        if key == "ipv4.never-default":
+            continue
+        if key in ("connection.interface-name", "802-11-wireless.ssid", "802-11-wireless-security.key-mgmt"):
+            if key in previous:
+                settings.append((key, previous[key][0]))
+            continue
+        settings.append((key, first(previous.get(key), defaults.get(key, ""))))
+    settings.append(("ipv4.never-default", first(previous.get("ipv4.never-default"), "no")))
+    ok, err = set_settings(name, settings)
+    if not ok:
+        return False, err or "Could not restore the Wi-Fi profile."
+    if not previous.get("802-11-wireless-security.key-mgmt"):
+        nm("connection", "modify", name, "remove", "802-11-wireless-security", timeout=20)
+    code, _, err = nm("connection", "modify", name, "ipv4.routes", "", timeout=20)
+    if code != 0:
+        return False, err or "Could not clear restored routes."
+    for route in previous.get("ipv4.routes", []):
+        code, _, err = nm("connection", "modify", name, "+ipv4.routes", route, timeout=20)
+        if code != 0:
+            return False, err or f"Could not restore route {route}."
+    return True, ""
+
+
+def cmd_wifi_profile(args) -> int:
+    name = (args.name or "").strip()
+    if not name:
+        return fail("A Wi-Fi profile name is required.", 2)
+    entry = next((item for item in wifi_profiles() if item["name"] == name), None)
+    if entry is None:
+        return fail(f"{name} is not a saved Wi-Fi profile.", 2)
+    props = nm_show(
+        "connection",
+        name,
+        [
+            "connection.type",
+            "802-11-wireless-security.psk",
+            "802-11-wireless-security.wep-key0",
+            "802-1x.identity",
+        ],
+        show_secrets=True,
+    )
+    password = first(props.get("802-11-wireless-security.psk")) or first(props.get("802-11-wireless-security.wep-key0"))
+    entry["password"] = password
+    if "802-1x.identity" in props:
+        entry["identity"] = first(props.get("802-1x.identity"))
+    out({"ok": True, "profile": entry})
+    return 0
+
+
+def cmd_wifi_delete(args) -> int:
+    name = (args.name or "").strip()
+    if not name:
+        return fail("A Wi-Fi profile name is required.", 2)
+    props = nm_show("connection", name, ["connection.type", "connection.uuid"])
+    if not props or first(props.get("connection.type")) not in ("802-11-wireless", "wifi"):
+        return fail(f"{name} is not a saved Wi-Fi profile.", 2)
+    code, _, err = nm("connection", "delete", name, timeout=20)
+    if code != 0:
+        return fail(err or f"Could not delete {name}.")
+    drop_meta(profile_name=name)
+    try:
+        if WIFI_LAST_FILE.exists():
+            state = json.loads(WIFI_LAST_FILE.read_text(encoding="utf-8"))
+            if state.get("profile") == name:
+                WIFI_LAST_FILE.unlink()
+    except (OSError, ValueError):
+        pass
+    log({"action": "wifi-delete", "profile": name, "ok": True})
+    out({"ok": True, "deleted": True, "profile": name})
+    return 0
+
+
+def cmd_wifi_connect(args) -> int:
+    name = (args.name or "").strip()
+    if not name:
+        return fail("A Wi-Fi profile name is required.", 2)
+    code, stdout, _ = nm("-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show")
+    if code != 0:
+        return fail("Could not read saved Wi-Fi profiles.")
+    found = False
+    iface = ""
+    active = ""
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) >= 3 and parts[0] == name and parts[2] in ("802-11-wireless", "wifi"):
+            found = True
+            if len(parts) > 3 and parts[3]:
+                active = parts[3]
+    if not found:
+        return fail(f"{name} is not a saved Wi-Fi profile.", 2)
+    prev_iface, prev_active = active_wifi_connection()
+    props = nm_show("connection", name, ["connection.interface-name"])
+    iface = first(props.get("connection.interface-name"), prev_iface)
+    # Refuse to steal an active connection with the same name? No-op success.
+    if prev_active == name and active:
+        out({"ok": True, "activated": True, "pending": False, "profile": name})
+        return 0
+    save_wifi_last("wifi-connect", iface, name, False, None, prev_active, prev_iface)
+    code, _, err = nm("connection", "up", name, timeout=45)
+    pending = False
+    if code != 0:
+        if re.search(r"not available|no carrier|unavailable|not compatible", err, re.I):
+            pending = True
+        elif re.search(r"not authorized|not permitted|permission", err, re.I):
+            return fail(
+                "NetworkManager refused the change (not authorized). "
+                "Add your user to the wheel group or run the tool with sudo."
+            )
+        else:
+            return fail(err or f"Could not activate {name}.")
+    log({"action": "wifi-connect", "profile": name, "ok": True, "pending": pending})
+    out({"ok": True, "activated": True, "pending": pending, "profile": name})
+    return 0
+
+
+def cmd_wifi_revert(args) -> int:
+    if not WIFI_LAST_FILE.exists():
+        return fail("There is no Wi-Fi action to restore.")
+    try:
+        state = json.loads(WIFI_LAST_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return fail(f"Could not read the Wi-Fi rollback point: {exc}")
+    action = state.get("action", "")
+    iface = state.get("iface", "")
+    profile_name = state.get("profile", "")
+    previous = state.get("previousProfile")
+    steps: list[dict] = []
+    if state.get("created") and profile_name:
+        code, _, err = nm("connection", "delete", profile_name, timeout=20)
+        if code != 0 and "unknown" not in err.lower() and "not found" not in err.lower():
+            return fail(err or f"Could not remove {profile_name}.")
+        steps.append({"title": "Remove " + profile_name, "status": "ok"})
+    elif previous and profile_name:
+        ok, err = restore_wifi_profile_settings(profile_name, previous)
+        if not ok:
+            return fail(err or f"Could not restore {profile_name}.")
+        steps.append({"title": "Restore " + profile_name, "status": "ok"})
+    previous_active = state.get("previousActive") or ""
+    if action == "wifi-ip" and profile_name:
+        code, _, _ = nm("device", "reapply", iface, timeout=30)
+        if code != 0:
+            nm("connection", "up", profile_name, timeout=45)
+        steps.append({"title": "Reapply " + profile_name, "status": "ok"})
+    elif previous_active:
+        code, _, err = nm("connection", "up", previous_active, timeout=45)
+        if code != 0:
+            return fail(err or f"Could not reactivate {previous_active}.")
+        steps.append({"title": "Reactivate " + previous_active, "status": "ok"})
+    elif iface:
+        nm("device", "disconnect", iface, timeout=20)
+        steps.append({"title": "Leave " + iface + " disconnected", "status": "ok"})
+    try:
+        WIFI_LAST_FILE.unlink()
+    except OSError:
+        pass
+    log({"action": "wifi-revert", "wifiAction": action, "profile": profile_name, "ok": True})
+    out({"ok": True, "reverted": True, "wifiAction": action, "steps": steps})
+    return 0
+
+
+def wifi_profiles() -> list[dict]:
+    code, stdout, _ = nm("-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show")
+    if code != 0:
+        return []
+    result: list[dict] = []
+    for line in stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 3:
+            continue
+        if parts[2] not in ("802-11-wireless", "wifi"):
+            continue
+        name, uid = parts[0], parts[1]
+        device = parts[3] if len(parts) > 3 else ""
+        props = nm_show(
+            "connection",
+            name,
+            [
+                "connection.interface-name",
+                "connection.autoconnect",
+                "802-11-wireless.ssid",
+                "802-11-wireless.hidden",
+                "802-11-wireless-security.key-mgmt",
+                "ipv4.method",
+                "ipv4.addresses",
+                "ipv4.gateway",
+                "ipv4.dns",
+                "ipv4.dns-search",
+                "ipv4.dns-priority",
+                "ipv4.routes",
+                "ipv4.never-default",
+                "ipv4.route-metric",
+            ],
+        )
+        method = first(props.get("ipv4.method"), "auto")
+        try:
+            dns_priority = int(first(props.get("ipv4.dns-priority"), "0") or 0)
+        except ValueError:
+            dns_priority = 0
+        try:
+            metric = int(first(props.get("ipv4.route-metric"), "-1") or -1)
+        except ValueError:
+            metric = -1
+        result.append(
+            {
+                "name": name,
+                "uuid": uid,
+                "managed": name.startswith(PROFILE_PREFIX),
+                "ssid": first(props.get("802-11-wireless.ssid"), name.replace(PROFILE_PREFIX, "")),
+                "iface": first(props.get("connection.interface-name")),
+                "hidden": first(props.get("802-11-wireless.hidden"), "no") == "yes",
+                "security": first(props.get("802-11-wireless-security.key-mgmt"), "none") or "none",
+                "autoconnect": first(props.get("connection.autoconnect"), "yes") == "yes",
+                "active": device not in ("", "--"),
+                "device": "" if device in ("", "--") else device,
+                "method": method,
+                "mode": "static" if method == "manual" else "dhcp",
+                "address": first(props.get("ipv4.addresses")),
+                "gateway": first(props.get("ipv4.gateway")),
+                "dns": [item.strip() for item in first(props.get("ipv4.dns")).split(",") if item.strip()],
+                "dnsSearch": [item for item in first(props.get("ipv4.dns-search")).split(",") if item.strip()],
+                "dnsAll": dns_priority < 0,
+                "routes": parse_routes_property(props.get("ipv4.routes", [])),
+                "neverDefault": first(props.get("ipv4.never-default"), "no") == "yes",
+                "metric": metric,
+            }
+        )
+    result.sort(key=lambda row: (not row["active"], not row.get("managed", False), row["name"]))
+    return result
+
+
+def wifi_band(frequency: str) -> str:
+    match = re.search(r"(\d+)", frequency or "")
+    if not match:
+        return ""
+    mhz = int(match.group(1))
+    if 2400 <= mhz < 2500:
+        return "2.4 GHz"
+    if 4900 <= mhz < 5925:
+        return "5 GHz"
+    if 5925 <= mhz < 7125:
+        return "6 GHz"
+    return ""
+
+
+def wifi_scan(rescan: bool = True, profiles: bool = True) -> dict:
+    devices = wifi_device_list()
+    errors: list[str] = []
+    networks: dict[tuple[str, str], dict] = {}
+    for device in devices:
+        iface = device["name"]
+        code, stdout, err = nm(
+            "-t", "-f", "IN-USE,SSID,BSSID,SIGNAL,SECURITY,CHAN,FREQ,RATE",
+            "device", "wifi", "list", "ifname", iface, "--rescan", "yes" if rescan else "no", timeout=25,
+        )
+        if code != 0:
+            if err:
+                errors.append(err)
+            continue
+        for line in stdout.splitlines():
+            parts = split_terse(line)
+            if len(parts) < 5:
+                continue
+            in_use = parts[0].strip() == "*"
+            ssid = unescape_nm(parts[1])
+            bssid = unescape_nm(parts[2]) if len(parts) > 2 else ""
+            try:
+                signal = int(parts[3] or 0)
+            except ValueError:
+                signal = 0
+            security = parts[4] if len(parts) > 4 else ""
+            if security in ("--", "-- "):
+                security = ""
+            channel = parts[5] if len(parts) > 5 else ""
+            frequency = parts[6] if len(parts) > 6 else ""
+            rate = parts[7] if len(parts) > 7 else ""
+            if rate in ("--", "-- "):
+                rate = ""
+            key = (iface, ssid.lower() if ssid else bssid)
+            existing = networks.get(key)
+            entry = {
+                "device": iface,
+                "ssid": ssid,
+                "hidden": ssid == "",
+                "bssid": bssid,
+                "signal": signal,
+                "security": security,
+                "channel": channel,
+                "frequency": frequency,
+                "band": wifi_band(frequency),
+                "rate": rate,
+                "inUse": in_use,
+            }
+            if existing is None or signal > existing["signal"] or (in_use and not existing["inUse"]):
+                networks[key] = entry
+
+    rows = sorted(
+        networks.values(),
+        key=lambda row: (not row["inUse"], -row["signal"], row["hidden"], row["ssid"].lower()),
+    )
+    for device in devices:
+        iface = device["name"]
+        device["ipv4"] = ipv4_addresses(iface)
+        device["ipv6"] = ipv6_addresses(iface)
+        device["ipv6Primary"] = ipv6_primary(device["ipv6"])
+        general = nm_show("device", iface, ["IP4.GATEWAY", "IP4.DNS", "IP6.GATEWAY", "IP6.DNS", "GENERAL.HWADDR"])
+        props = nm_show(
+            "connection",
+            device["connection"],
+            [
+                "802-11-wireless.ssid",
+                "ipv4.method",
+                "ipv4.gateway",
+                "ipv4.dns",
+                "ipv4.dns-search",
+                "ipv4.dns-priority",
+                "ipv4.routes",
+                "ipv4.never-default",
+                "ipv4.route-metric",
+                "ipv6.method",
+                "ipv6.gateway",
+                "ipv6.dns",
+                "ipv6.dns-search",
+                "ipv6.routes",
+                "ipv6.never-default",
+                "ipv6.route-metric",
+            ],
+        ) if device["connection"] else {}
+        active = next((row for row in rows if row["device"] == iface and row["inUse"]), None)
+        dns = [item.strip() for item in first(props.get("ipv4.dns"), "").split(",") if item.strip()]
+        dns6 = [item.strip() for item in first(props.get("ipv6.dns"), "").split(",") if item.strip()]
+        try:
+            dns_priority = int(first(props.get("ipv4.dns-priority"), "0") or 0)
+        except ValueError:
+            dns_priority = 0
+        try:
+            route_metric = int(first(props.get("ipv4.route-metric"), "-1") or -1)
+        except ValueError:
+            route_metric = -1
+        try:
+            route_metric6 = int(first(props.get("ipv6.route-metric"), "-1") or -1)
+        except ValueError:
+            route_metric6 = -1
+        device["ssid"] = (
+            first(props.get("802-11-wireless.ssid"))
+            or (active or {}).get("ssid", "")
+            or device["connection"]
+        )
+        device["method"] = first(props.get("ipv4.method"), "")
+        device["gateway"] = first(props.get("ipv4.gateway")) or first(general.get("IP4.GATEWAY"), "")
+        device["gateway6"] = first(props.get("ipv6.gateway")) or first(general.get("IP6.GATEWAY"), "")
+        device["dns"] = dns or [item for item in general.get("IP4.DNS", []) if item]
+        device["dns6"] = dns6 or [item for item in general.get("IP6.DNS", []) if item]
+        device["dnsSearch"] = [item.strip() for item in first(props.get("ipv4.dns-search")).split(",") if item.strip()]
+        device["dnsSearch6"] = [item.strip() for item in first(props.get("ipv6.dns-search")).split(",") if item.strip()]
+        device["dnsAll"] = dns_priority < 0
+        device["routes"] = parse_routes_property(props.get("ipv4.routes", []))
+        device["routes6"] = parse_routes_property(props.get("ipv6.routes", []))
+        device["neverDefault"] = first(props.get("ipv4.never-default"), "no") == "yes"
+        device["neverDefault6"] = first(props.get("ipv6.never-default"), "no") == "yes"
+        device["metric"] = route_metric
+        device["metric6"] = route_metric6
+        device["method6"] = first(props.get("ipv6.method"), "")
+        device["mac"] = first(general.get("GENERAL.HWADDR"), "")
+        device["bssid"] = (active or {}).get("bssid", "")
+        device["channel"] = (active or {}).get("channel", "")
+        device["frequency"] = (active or {}).get("frequency", "")
+        device["band"] = (active or {}).get("band", "")
+        device["signal"] = (active or {}).get("signal", None)
+        device["security"] = (active or {}).get("security", "")
+        device["rate"] = (active or {}).get("rate", "")
+    return {
+        "ok": True,
+        "devices": devices,
+        "networks": rows,
+        "profiles": wifi_profiles() if profiles else [],
+        "errors": errors,
+    }
+
+
+def validate_ipv4_spec(mode: str, spec: dict) -> dict:
+    errors: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+    ip = None
+    prefix = None
+    network = None
+    gateway = None
+    address = ""
+    dns_servers: list[str] = []
+    address_raw = (spec.get("address") or "").strip()
+    gateway_raw = (spec.get("gateway") or "").strip()
+    if mode == "static":
+        if not address_raw:
+            errors.append("An IPv4 address is required for static addressing.")
+        else:
+            try:
+                if "/" in address_raw:
+                    interface = ipaddress.ip_interface(address_raw)
+                    ip = interface.ip
+                    prefix = interface.network.prefixlen
+                else:
+                    ip = ipaddress.ip_address(address_raw)
+            except ValueError:
+                errors.append(f"'{address_raw}' is not a valid IPv4 address.")
+        if ip is not None and ip.version != 4:
+            errors.append("Splitwire configures IPv4 addresses only.")
+            ip = None
+        if gateway_raw:
+            try:
+                gateway = ipaddress.ip_address(gateway_raw)
+                if gateway.version != 4:
+                    errors.append("The gateway must be an IPv4 address.")
+                    gateway = None
+            except ValueError:
+                errors.append(f"'{gateway_raw}' is not a valid IPv4 gateway.")
+        chosen_prefix = spec.get("prefix")
+        if ip is not None and prefix is None:
+            if chosen_prefix not in (None, "", "auto"):
+                try:
+                    prefix = int(chosen_prefix)
+                except (TypeError, ValueError):
+                    errors.append(f"'{chosen_prefix}' is not a valid prefix length.")
+                    prefix = None
+            else:
+                prefix = infer_prefix(ip, gateway)
+                notes.append(f"No prefix given, inferred /{prefix} from the address and gateway.")
+        if prefix is not None and not 1 <= prefix <= 32:
+            errors.append("The subnet prefix must be between /1 and /32.")
+            prefix = None
+        if ip is not None and prefix is not None:
+            network = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
+            address = f"{ip}/{prefix}"
+            if prefix <= 30:
+                reserved = {network.network_address, network.broadcast_address}
+                if ip in reserved:
+                    role = "network" if ip == network.network_address else "broadcast"
+                    errors.append(
+                        f"{ip} is the {role} address of {network}; pick a usable host address "
+                        f"({network.network_address + 1} – {network.broadcast_address - 1})."
+                    )
+            if gateway is not None:
+                if gateway == ip:
+                    errors.append("The gateway cannot be the same address as the interface.")
+                elif prefix <= 30 and gateway not in network:
+                    errors.append(f"Gateway {gateway} is outside {network}. Change the prefix or the gateway.")
+                elif prefix == 31 and gateway not in (network.network_address, network.broadcast_address):
+                    warnings.append(f"For {network} (/31) the gateway is normally the other address in the pair.")
+                elif prefix <= 30 and gateway in (network.network_address, network.broadcast_address):
+                    errors.append(f"Gateway {gateway} is the network or broadcast address of {network}.")
+    else:
+        if address_raw or gateway_raw:
+            notes.append("DHCP assigns the address and gateway; manual values were ignored.")
+    for server in split_list(spec.get("dns") or ""):
+        try:
+            parsed = ipaddress.ip_address(server)
+            dns_servers.append(str(parsed))
+        except ValueError:
+            errors.append(f"'{server}' is not a valid DNS server address.")
+    data = {
+        "method": "manual" if mode == "static" else "auto",
+        "mode": mode,
+        "ip": str(ip) if ip is not None else "",
+        "prefix": prefix,
+        "address": address,
+        "network": str(network) if network is not None else "",
+        "gateway": str(gateway) if gateway is not None else "",
+        "dns": dns_servers,
+    }
+    return {"errors": errors, "warnings": warnings, "notes": notes, "data": data}
+
+
+def validate_wifi_extras(spec: dict, gateway_str: str, network_str: str) -> dict:
+    errors: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+    routes: list[str] = []
+    gateway = ipaddress.ip_address(gateway_str) if gateway_str else None
+    network = ipaddress.ip_network(network_str, strict=False) if network_str else None
+    for cidr_raw, next_hop_raw in parse_route_tokens(spec.get("routes") or ""):
+        try:
+            route_net = ipaddress.ip_network(cidr_raw, strict=False)
+        except ValueError:
+            errors.append(f"'{cidr_raw}' is not a valid route network (use CIDR, e.g. 10.0.0.0/8).")
+            continue
+        if route_net.version != 4:
+            errors.append(f"{cidr_raw} is not an IPv4 route.")
+            continue
+        if route_net.prefixlen == 0:
+            errors.append("0.0.0.0/0 is the default route; enable Internet/default mode instead of a route.")
+            continue
+        next_hop = next_hop_raw or gateway_str
+        if not next_hop:
+            errors.append(f"Route {route_net} needs a next hop (no gateway is set).")
+            continue
+        try:
+            next_hop_ip = ipaddress.ip_address(next_hop)
+        except ValueError:
+            errors.append(f"Route {route_net} has an invalid next hop '{next_hop}'.")
+            continue
+        if network is not None and route_net == network:
+            notes.append(f"Route {route_net} is the connected subnet and is already implicit.")
+            continue
+        value = f"{route_net} {next_hop_ip}"
+        if value in routes:
+            continue
+        routes.append(value)
+        if network is not None and gateway is not None and next_hop_ip not in network:
+            warnings.append(
+                f"Route {route_net} uses next hop {next_hop_ip}, which is outside {network}. "
+                "It is only reachable if another on-link route covers it."
+            )
+    dns_search: list[str] = []
+    for domain in split_list(spec.get("dns_search") or ""):
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{1,253}", domain) or domain.startswith("."):
+            errors.append(f"'{domain}' is not a valid DNS search domain.")
+        else:
+            dns_search.append(domain)
+    dns_all = bool(spec.get("dns_all"))
+    metric = None
+    raw_metric = spec.get("metric")
+    if raw_metric not in (None, ""):
+        try:
+            metric = int(raw_metric)
+        except (TypeError, ValueError):
+            errors.append("Route metric must be a number.")
+            metric = None
+        else:
+            if metric < 0:
+                errors.append("Route metric must be 0 or greater.")
+                metric = None
+    return {
+        "errors": errors,
+        "warnings": warnings,
+        "notes": notes,
+        "routes": routes,
+        "dnsSearch": dns_search,
+        "dnsAll": dns_all,
+        "dnsSearchEffective": dns_search + (["~."] if dns_all else []),
+        "neverDefault": bool(spec.get("never_default", False)),
+        "metric": metric,
+    }
+
+
+def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
+    errors: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+
+    devices = wifi_device_list()
+    iface = (spec.get("iface") or "").strip()
+    if not devices:
+        errors.append("No Wi-Fi interface was found on this machine.")
+    elif iface:
+        if iface not in [item["name"] for item in devices]:
+            errors.append(f"{iface} is not a Wi-Fi interface managed by NetworkManager.")
+    else:
+        chosen = next((item for item in devices if item["connected"]), devices[0])
+        iface = chosen["name"]
+    managed = nm_show("device", iface, ["GENERAL.NM-MANAGED"]) if iface else {}
+    if iface and first(managed.get("GENERAL.NM-MANAGED"), "yes") == "no":
+        errors.append(f"{iface} is unmanaged by NetworkManager; Splitwire cannot configure it.")
+
+    ssid = (spec.get("ssid") or "").strip()
+    if not ssid:
+        errors.append("A network name (SSID) is required.")
+    elif len(ssid.encode("utf-8")) > 32:
+        errors.append("The SSID must be at most 32 bytes.")
+
+    requested_profile = (spec.get("profile") or "").strip()
+    profile_name = requested_profile or derive_profile_name(spec.get("name") or ssid, iface)
+    existing_props = nm_show("connection", profile_name, ["connection.uuid", "connection.type"])
+    existing = bool(existing_props.get("connection.uuid"))
+    existing_type = first(existing_props.get("connection.type"))
+    if requested_profile and not existing:
+        errors.append(f"Saved Wi-Fi profile {profile_name} was not found.")
+    if existing and existing_type not in ("", "802-11-wireless"):
+        errors.append(f"{profile_name} already exists as a non-Wi-Fi connection; choose another name.")
+    if existing and existing_type in ("", "802-11-wireless"):
+        existing_security = first(
+            nm_show("connection", profile_name, ["802-11-wireless-security.key-mgmt"]).get(
+                "802-11-wireless-security.key-mgmt"
+            ),
+            "none",
+        ) or "none"
+        if existing_security not in WIFI_SECURITY:
+            errors.append(
+                f"{profile_name} uses unsupported Wi-Fi security '{existing_security}'; "
+                "Splitwire can view it but cannot edit it safely."
+            )
+
+    security = (spec.get("security") or "wpa-psk").strip().lower()
+    if security not in WIFI_SECURITY:
+        errors.append(f"Unknown Wi-Fi security '{security}'. Use one of: {', '.join(WIFI_SECURITY)}.")
+        security = "wpa-psk"
+    password = str(spec.get("password") or "")
+    hidden = bool(spec.get("hidden", False))
+    keep_password = bool(spec.get("keep_password", False))
+    if security == "none":
+        if password:
+            notes.append("Open Wi-Fi networks use no password; it was ignored.")
+        password = ""
+    else:
+        if not password:
+            if not (keep_password and existing):
+                errors.append("A Wi-Fi password is required for this security type.")
+        elif "\n" in password or "\r" in password:
+            errors.append("The Wi-Fi password cannot contain newlines.")
+        elif len(password) != len(password.strip()):
+            errors.append("The Wi-Fi password cannot start or end with whitespace.")
+        elif not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9A-Fa-f]{64}", password)):
+            errors.append("The Wi-Fi password must be 8–63 characters (or 64 hex digits).")
+
+    mode = (spec.get("mode") or "dhcp").strip().lower()
+    if mode not in ("dhcp", "static"):
+        errors.append("Wi-Fi addressing must be 'dhcp' or 'static'.")
+        mode = "dhcp"
+    ipv4 = validate_ipv4_spec(mode, spec)
+    errors.extend(ipv4["errors"])
+    warnings.extend(ipv4["warnings"])
+    notes.extend(ipv4["notes"])
+    addressing = ipv4["data"]
+    extras = validate_wifi_extras(spec, addressing["gateway"], addressing["network"])
+    errors.extend(extras["errors"])
+    warnings.extend(extras["warnings"])
+    notes.extend(extras["notes"])
+
+    derived = {
+        "iface": iface,
+        "ssid": ssid,
+        "security": security,
+        "hidden": hidden,
+        "profile": profile_name,
+        "method": addressing["method"],
+        "mode": mode,
+        "ip": addressing["ip"],
+        "prefix": addressing["prefix"],
+        "address": addressing["address"],
+        "network": addressing["network"],
+        "gateway": addressing["gateway"],
+        "dns": addressing["dns"],
+        "dnsSearch": extras["dnsSearch"],
+        "dnsAll": extras["dnsAll"],
+        "dnsSearchEffective": extras["dnsSearchEffective"],
+        "routes": extras["routes"],
+        "neverDefault": extras["neverDefault"],
+        "metric": extras["metric"],
+        "keepPassword": keep_password,
+        "autoconnect": bool(spec.get("autoconnect", True)),
+        "existing": existing,
+        "uuid": first(existing_props.get("connection.uuid")),
+    }
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "notes": notes, "derived": derived}
+
+
+def wifi_ipv4_setting_pairs(derived: dict) -> list[tuple[str, str]]:
+    """Shared IPv4/DNS/route-metric settings for wifi-apply and wifi-ip."""
+    settings: list[tuple[str, str]] = [
+        ("ipv4.method", derived["method"]),
+        ("ipv4.dns", ",".join(derived["dns"])),
+        ("ipv4.dns-search", ",".join(derived.get("dnsSearchEffective", []))),
+    ]
+    dns_all = bool(derived["dns"]) and bool(derived.get("dnsAll"))
+    settings.extend(
+        [
+            ("ipv4.dns-priority", "-10" if dns_all else "0"),
+            ("ipv6.dns-priority", "-10" if dns_all else "0"),
+            ("ipv4.ignore-auto-dns", "yes" if derived["dns"] else "no"),
+        ]
+    )
+    if derived["method"] == "manual":
+        settings.append(("ipv4.addresses", derived["address"]))
+        settings.append(("ipv4.gateway", derived["gateway"]))
+    else:
+        settings.append(("ipv4.addresses", ""))
+        settings.append(("ipv4.gateway", ""))
+    if derived.get("metric") is not None:
+        settings.append(("ipv4.route-metric", str(derived["metric"])))
+    # NetworkManager clears never-default when a gateway is written, so it must
+    # stay last in the modify call.
+    settings.append(("ipv4.never-default", "yes" if derived.get("neverDefault") else "no"))
+    return settings
+
+
+def apply_profile_routes(profile_name: str, routes: list[str]) -> tuple[bool, str]:
+    code, _, err = nm("connection", "modify", profile_name, "ipv4.routes", "", timeout=20)
+    if code != 0:
+        return False, err or "Could not clear Wi-Fi routes."
+    for route in routes:
+        code, _, err = nm("connection", "modify", profile_name, "+ipv4.routes", route, timeout=20)
+        if code != 0:
+            return False, f"Route {route}: {err}"
+    return True, ""
+
+
+def apply_wifi(spec: dict) -> dict:
+    result = validate_wifi_spec(spec)
+    if not result["ok"]:
+        return {**result, "applied": False}
+    derived = result["derived"]
+    profile_name = derived["profile"]
+    iface = derived["iface"]
+    ssid = derived["ssid"]
+    security = derived["security"]
+    password = str(spec.get("password") or "")
+    uuid = derived.get("uuid") or ""
+    created = not derived["existing"]
+    previous_profile = capture_wifi_profile(profile_name) if not created else None
+    previous_iface, previous_active = active_wifi_connection()
+    save_wifi_last("wifi-apply", iface, profile_name, created, previous_profile, previous_active, previous_iface)
+
+    radio_code, radio_out, _ = nm("radio", "wifi")
+    if radio_code == 0 and radio_out.strip() == "disabled":
+        nm("radio", "wifi", "on")
+
+    if created:
+        code, _, err = nm(
+            "connection", "add", "type", "wifi", "ifname", iface,
+            "con-name", profile_name, "ssid", ssid, timeout=20,
+        )
+        if code != 0:
+            return {**result, "ok": False, "errors": [err or "Could not create the Wi-Fi profile."], "applied": False}
+        code, uuid_out, _ = nm("-g", "connection.uuid", "connection", "show", profile_name)
+        if code == 0 and uuid_out.strip():
+            uuid = uuid_out.strip()
+
+    settings: list[tuple[str, str]] = [
+        ("connection.autoconnect", "no"),
+        ("connection.autoconnect-priority", "50"),
+        ("connection.interface-name", iface),
+        ("802-11-wireless.ssid", ssid),
+        ("802-11-wireless.hidden", "yes" if derived["hidden"] else "no"),
+    ]
+    if security != "none":
+        settings.append(("802-11-wireless-security.key-mgmt", security))
+    settings.extend(wifi_ipv4_setting_pairs(derived))
+
+    ok, err = set_settings(profile_name, settings)
+    if not ok:
+        if created:
+            nm("connection", "delete", profile_name, timeout=20)
+        return {**result, "ok": False, "errors": [err or "Could not write the Wi-Fi profile."], "applied": False}
+
+    routes_ok, routes_err = apply_profile_routes(profile_name, derived.get("routes", []))
+    if not routes_ok:
+        if created:
+            nm("connection", "delete", profile_name, timeout=20)
+        return {**result, "ok": False, "errors": [routes_err], "applied": False}
+
+    if security == "none":
+        nm("connection", "modify", profile_name, "remove", "802-11-wireless-security", timeout=20)
+    elif password:
+        # Write the passphrase over stdin so it never appears in an argv list.
+        script = f"set wifi-sec.psk {password}\nsave\nquit\n"
+        edit_cmd = [NMCLI, "connection", "edit", "uuid", uuid] if uuid else [NMCLI, "connection", "edit", profile_name]
+        code, edit_out, edit_err = run(edit_cmd, timeout=25, input_text=script)
+        edit_failed = code != 0 or any(
+            line.strip().startswith("Error:") for line in (edit_out + "\n" + edit_err).splitlines()
+        )
+        if edit_failed:
+            if created:
+                nm("connection", "delete", profile_name, timeout=20)
+            detail = edit_err or next(
+                (line.strip() for line in edit_out.splitlines() if line.strip().startswith("Error:")), ""
+            )
+            return {**result, "ok": False, "errors": [detail or "Could not save the Wi-Fi password."], "applied": False}
+
+    up_code, _, up_err = nm("connection", "up", profile_name, timeout=45)
+    if up_code != 0:
+        if created:
+            nm("connection", "delete", profile_name, timeout=20)
+            message = up_err or "Could not activate the Wi-Fi connection."
+        else:
+            message = "Saved the profile, but could not activate it: " + (up_err or "connection failed")
+        if re.search(r"Secrets were required|Passwords or encryption keys are required|not provided", up_err, re.I):
+            message = f"Could not connect to '{ssid}': wrong password or incompatible security settings."
+        elif re.search(r"not authorized|not permitted|permission", up_err, re.I):
+            message = (
+                "NetworkManager refused the change (not authorized). "
+                "Add your user to the wheel group or run the tool with sudo."
+            )
+        return {**result, "ok": False, "errors": [message], "applied": False}
+
+    nm(
+        "connection", "modify", profile_name,
+        "connection.autoconnect", "yes" if derived["autoconnect"] else "no",
+        timeout=20,
+    )
+    return {
+        "ok": True,
+        "applied": True,
+        "errors": [],
+        "warnings": result["warnings"],
+        "notes": result["notes"],
+        "derived": derived,
+        "profile": profile_name,
+        "uuid": uuid,
+    }
+
+
+def validate_wifi_ip(spec: dict) -> dict:
+    errors: list[str] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+    devices = wifi_device_list()
+    iface = (spec.get("iface") or "").strip()
+    device = None
+    if not devices:
+        errors.append("No Wi-Fi interface was found on this machine.")
+    elif iface:
+        device = next((item for item in devices if item["name"] == iface), None)
+        if device is None:
+            errors.append(f"{iface} is not a Wi-Fi interface managed by NetworkManager.")
+    else:
+        device = next((item for item in devices if item["connected"]), devices[0])
+        iface = device["name"]
+    if device is not None:
+        iface = device["name"]
+        if not device["connected"] or not device["connection"]:
+            errors.append("No Wi-Fi network is connected on this interface; connect first to edit its IPv4 settings.")
+    mode = (spec.get("mode") or "static").strip().lower()
+    if mode not in ("dhcp", "static"):
+        errors.append("Wi-Fi addressing must be 'dhcp' or 'static'.")
+        mode = "static"
+    ipv4 = validate_ipv4_spec(mode, spec)
+    errors.extend(ipv4["errors"])
+    warnings.extend(ipv4["warnings"])
+    notes.extend(ipv4["notes"])
+    addressing = ipv4["data"]
+    extras = validate_wifi_extras(spec, addressing["gateway"], addressing["network"])
+    errors.extend(extras["errors"])
+    warnings.extend(extras["warnings"])
+    notes.extend(extras["notes"])
+    derived = {
+        "iface": iface,
+        "connection": device["connection"] if device else "",
+        "method": addressing["method"],
+        "mode": mode,
+        "ip": addressing["ip"],
+        "prefix": addressing["prefix"],
+        "address": addressing["address"],
+        "network": addressing["network"],
+        "gateway": addressing["gateway"],
+        "dns": addressing["dns"],
+        "dnsSearch": extras["dnsSearch"],
+        "dnsAll": extras["dnsAll"],
+        "dnsSearchEffective": extras["dnsSearchEffective"],
+        "routes": extras["routes"],
+        "neverDefault": extras["neverDefault"],
+        "metric": extras["metric"],
+    }
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "notes": notes, "derived": derived}
+
+
+def apply_wifi_ip(spec: dict) -> dict:
+    result = validate_wifi_ip(spec)
+    if not result["ok"]:
+        return {**result, "applied": False}
+    derived = result["derived"]
+    iface = derived["iface"]
+    connection = derived["connection"]
+    previous_profile = capture_wifi_profile(connection)
+    save_wifi_last("wifi-ip", iface, connection, False, previous_profile, connection, iface)
+    ok, err = set_settings(connection, wifi_ipv4_setting_pairs(derived))
+    if not ok:
+        return {**result, "ok": False, "errors": [err or "Could not update the Wi-Fi IPv4 settings."], "applied": False}
+    routes_ok, routes_err = apply_profile_routes(connection, derived.get("routes", []))
+    if not routes_ok:
+        return {**result, "ok": False, "errors": [routes_err], "applied": False}
+    code, _, reapply_err = nm("device", "reapply", iface, timeout=30)
+    if code != 0:
+        code, _, up_err = nm("connection", "up", connection, timeout=45)
+        if code != 0:
+            detail = up_err or reapply_err or "Could not reactivate the Wi-Fi connection."
+            if re.search(r"not authorized|not permitted|permission", detail, re.I):
+                detail = (
+                    "NetworkManager refused the change (not authorized). "
+                    "Add your user to the wheel group or run the tool with sudo."
+                )
+            return {**result, "ok": False, "errors": [detail], "applied": False}
+    if derived["method"] == "manual":
+        expected = derived["address"]
+        deadline = time.time() + 3
+        while expected not in ipv4_addresses(iface) and time.time() < deadline:
+            time.sleep(0.2)
+    else:
+        deadline = time.time() + 5
+        while not ipv4_addresses(iface) and time.time() < deadline:
+            time.sleep(0.25)
+    return {
+        "ok": True,
+        "applied": True,
+        "errors": [],
+        "warnings": result["warnings"],
+        "notes": result["notes"],
+        "derived": derived,
+        "profile": connection,
+        "addresses": ipv4_addresses(iface),
+    }
 
 
 # ----------------------------------------------------------------------- probes
@@ -582,13 +1696,91 @@ def probes(derived: dict | None = None) -> dict:
     }
 
 
+# --------------------------------------------------------------------- fallback
+
+
+def ensure_internet_fallback() -> dict:
+    """Restore internet through another available link when the saved cable link is down.
+
+    Only acts when a non-isolated Splitwire ethernet profile is saved to
+    auto-connect and no default route exists at all. In that case the only
+    practical fallback is Wi-Fi: enable its radio if disabled and let
+    NetworkManager reconnect it.
+    """
+    if primary_default(routes()):
+        return {"needed": False}
+    wanted = [
+        entry for entry in profiles()
+        if entry.get("autoconnect") and entry.get("mode") in ("split", "internet", "dhcp")
+    ]
+    if not wanted:
+        return {"needed": False}
+    devices = wifi_device_list()
+    if not devices:
+        return {"needed": True, "ok": False, "actions": [], "default": "", "error": "No Wi-Fi interface available"}
+    actions: list[str] = []
+    radio_code, radio_out, radio_err = nm("radio", "wifi")
+    enabled_radio = False
+    if radio_code == 0 and radio_out.strip() == "disabled":
+        code, _, err = nm("radio", "wifi", "on", timeout=15)
+        actions.append("wifi-radio-on")
+        if code == 0:
+            enabled_radio = True
+        else:
+            return {
+                "needed": True,
+                "ok": False,
+                "actions": actions,
+                "default": "",
+                "error": err or "Could not enable the Wi-Fi radio",
+            }
+    elif radio_code != 0:
+        return {
+            "needed": True,
+            "ok": False,
+            "actions": actions,
+            "default": "",
+            "error": radio_err or "Could not read Wi-Fi radio state",
+        }
+    default = None
+    if enabled_radio:
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            default = primary_default(routes())
+            if default:
+                break
+            time.sleep(0.4)
+    if not default:
+        device = next((item for item in devices if item.get("connected")), devices[0])
+        nm("device", "connect", device["name"], timeout=30)
+        actions.append("device-connect")
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            default = primary_default(routes())
+            if default:
+                break
+            time.sleep(0.4)
+    result = {
+        "needed": True,
+        "ok": bool(default),
+        "actions": actions,
+        "default": (default or {}).get("dev", ""),
+        "iface": (default or {}).get("dev", ""),
+    }
+    if not default:
+        result["error"] = "No default route after attempting Wi-Fi fallback"
+    log({"action": "fallback", **result})
+    return result
+
+
 # --------------------------------------------------------------------- snapshot
 
 
-def snapshot(light: bool = False, heal: bool = False) -> dict:
+def snapshot(light: bool = False, heal: bool = False, fallback: bool = False) -> dict:
+    fallback_result = ensure_internet_fallback() if fallback else {"needed": False}
     route_rows = routes()
     default = primary_default(route_rows)
-    devices = interfaces()
+    devices = interfaces(route_rows)
     if heal:
         # Another tool (`omarchy dns`) rewrites ipv4.dns on every profile. Put
         # a Splitwire profile's saved DNS back when it has drifted, so a
@@ -604,22 +1796,38 @@ def snapshot(light: bool = False, heal: bool = False) -> dict:
                 repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"])
             elif entry.get("dns"):
                 repair_profile_dns(profile.get("name", ""), entry["dns"], device["name"])
+        # Re-read so this snapshot reports the repaired DNS instead of the drift.
+        devices = interfaces(route_rows)
     name_ok, name_out, _ = nm("-t", "-f", "HOSTNAME", "general")
     _, version_out, _ = nm("--version")
     version_match = re.search(r"version\s+(\S+)", version_out or "")
     state_code, state_out, _ = nm("-t", "-f", "STATE,CONNECTIVITY", "general", "status")
     state_parts = split_terse(state_out.strip()) if state_code == 0 else []
-    servers = sorted({server for device in devices for server in device.get("dns", [])})
-    # The ethernet devices are the only ones in `devices`, but the routing
-    # section wants to show the DNS the whole machine actually uses, Wi-Fi
-    # included. Ask NetworkManager for every device once.
-    dns_code, dns_out, _ = nm("-m", "multiline", "-f", "IP4.DNS", "device", "show")
-    if dns_code == 0:
-        for line in dns_out.splitlines():
-            if line.startswith("IP4.DNS") and ":" in line:
-                value = unescape_nm(line.split(":", 1)[1].strip())
-                if value and value != "--" and value not in servers:
-                    servers.append(value)
+    # A NetworkManager/global DNS override replaces every link's DNS, and the
+    # device IP4.DNS property can keep showing the old lease. Read the
+    # configured override so the routing footer follows omarchy dns changes.
+    forced = os.environ.get("SPLITWIRE_DNS_OVERRIDE")
+    if forced == "0":
+        override_active = False
+        nm_override_servers: list[str] = []
+    else:
+        nm_override, nm_override_servers = networkmanager_dns_config()
+        override_active = True if forced == "1" else nm_override
+    override_servers = [] if forced == "0" else (nm_override_servers or resolved_dns_servers())
+    if override_servers:
+        servers = override_servers
+    else:
+        servers = sorted({server for device in devices for server in device.get("dns", [])})
+        # The ethernet devices are the only ones in `devices`, but the routing
+        # section wants to show the DNS the whole machine actually uses, Wi-Fi
+        # included. Ask NetworkManager for every device once.
+        dns_code, dns_out, _ = nm("-m", "multiline", "-f", "IP4.DNS", "device", "show")
+        if dns_code == 0:
+            for line in dns_out.splitlines():
+                if line.startswith("IP4.DNS") and ":" in line:
+                    value = unescape_nm(line.split(":", 1)[1].strip())
+                    if value and value != "--" and value not in servers:
+                        servers.append(value)
     # The systemd-resolved stub is not a real upstream; hide it when we know one.
     if len(servers) > 1 and "127.0.0.53" in servers:
         servers.remove("127.0.0.53")
@@ -659,8 +1867,10 @@ def snapshot(light: bool = False, heal: bool = False) -> dict:
         "routes": route_rows,
         "default": default,
         "dns": {"servers": servers},
-        "systemDnsOverride": system_dns_override(),
+        "systemDnsOverride": override_active,
         "rollback": rollback,
+        "wifiRollback": wifi_rollback_info(),
+        "fallback": fallback_result,
         "reach": {"internet": None, "dns": None, "gateway": None} if light else probes(),
     }
 
@@ -721,6 +1931,24 @@ def derive_profile_name(label: str, iface: str) -> str:
     if clean.startswith(PROFILE_PREFIX):
         return clean
     return PROFILE_PREFIX + clean
+
+
+def other_link_subnets(snap: dict, iface: str) -> list[tuple[str, ipaddress.IPv4Network]]:
+    links: list[tuple[str, ipaddress.IPv4Network]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in snap.get("routes", []):
+        other_dev = row.get("dev")
+        if not other_dev or other_dev == iface or row.get("dst") == "default" or row.get("scope") != "link":
+            continue
+        try:
+            subnet = ipaddress.ip_network(row["dst"], strict=False)
+        except ValueError:
+            continue
+        key = (other_dev, str(subnet))
+        if key not in seen:
+            seen.add(key)
+            links.append((other_dev, subnet))
+    return links
 
 
 def validate_spec(spec: dict, snap: dict) -> dict:
@@ -953,20 +2181,25 @@ def validate_spec(spec: dict, snap: dict) -> dict:
             )
         elif not current_default.get("dev"):
             warnings.append("No other default route exists; internet will be unreachable in this mode.")
-    if mode == "split" and current_default.get("dev") and current_default.get("dev") != iface:
-        other_dev = current_default["dev"]
-        for row in snap.get("routes", []):
-            if row.get("dev") == other_dev and row.get("dst") != "default" and row.get("scope") == "link":
-                try:
-                    other_subnet = ipaddress.ip_network(row["dst"], strict=False)
-                except ValueError:
-                    continue
-                for route_net, _ in route_entries:
-                    if route_net.overlaps(other_subnet) and route_net != other_subnet:
-                        warnings.append(
-                            f"Route {route_net} overlaps {other_dev}'s subnet {other_subnet}; "
-                            "traffic to that range may stop using the internet link."
-                        )
+    other_links = other_link_subnets(snap, iface)
+    if network is not None:
+        for other_dev, other_subnet in other_links:
+            if network.overlaps(other_subnet):
+                warnings.append(
+                    f"Subnet {network} overlaps {other_dev}'s subnet {other_subnet}; "
+                    "the lower-metric interface handles that range, so hosts on the other link may be unreachable."
+                )
+    if route_entries:
+        checked_overlaps: set[tuple[str, str, str]] = set()
+        for other_dev, other_subnet in other_links:
+            for route_net, _ in route_entries:
+                key = (str(route_net), other_dev, str(other_subnet))
+                if route_net.overlaps(other_subnet) and key not in checked_overlaps:
+                    checked_overlaps.add(key)
+                    warnings.append(
+                        f"Route {route_net} overlaps {other_dev}'s subnet {other_subnet}; "
+                        "traffic to that range may stop using the internet link."
+                    )
 
     network_label = ""
     usable_first = ""
@@ -1383,11 +2616,15 @@ def verify_summary(verify: dict) -> str:
 def verify_state(derived: dict, snap: dict, pending: bool = False) -> dict:
     iface = derived["iface"]
     expected = derived["address"]
+    is_auto = derived.get("method") == "auto"
     deadline = time.time() + (0 if pending else 6)
     addresses: list[str] = []
     while True:
         addresses = ipv4_addresses(iface)
-        if expected and expected in addresses:
+        if is_auto:
+            if addresses:
+                break
+        elif expected and expected in addresses:
             break
         if time.time() >= deadline:
             break
@@ -1398,7 +2635,7 @@ def verify_state(derived: dict, snap: dict, pending: bool = False) -> dict:
     default_dev = (default or {}).get("dev") or ""
     takes_default = derived["mode"] == "internet" or (derived["mode"] == "split" and derived.get("priority") == "ethernet")
     verify = {
-        "address": bool(expected and expected in addresses),
+        "address": bool(addresses) if is_auto else bool(expected and expected in addresses),
         "addresses": addresses,
         "default": default_dev,
         "defaultGateway": (default or {}).get("gateway") or "",
@@ -1546,9 +2783,15 @@ def cmd_activate(args) -> int:
         timeout=20,
     )
     if iface:
-        for other in profiles():
-            if other["name"] != name and other.get("iface") == iface and other.get("autoconnect"):
-                nm("connection", "modify", other["name"], "connection.autoconnect", "no", timeout=10)
+        other_names = {entry["name"] for entry in profiles()} | {
+            entry["name"] for entry in wifi_profiles() if entry.get("managed")
+        }
+        for other_name in other_names:
+            if other_name == name:
+                continue
+            other_props = nm_show("connection", other_name, ["connection.interface-name", "connection.autoconnect"])
+            if first(other_props.get("connection.interface-name")) == iface and first(other_props.get("connection.autoconnect"), "yes") == "yes":
+                nm("connection", "modify", other_name, "connection.autoconnect", "no", timeout=10)
 
     code, _, err = nm("connection", "up", name, timeout=45)
     pending = False
@@ -1646,12 +2889,27 @@ def cmd_doctor(args) -> int:
     if not eth:
         add("interfaces", "Ethernet interfaces", "error", "No ethernet interface is visible to NetworkManager")
     else:
-        add(
-            "interfaces",
-            "Ethernet interfaces",
-            "ok",
-            ", ".join(item["name"] + (" (up)" if item["connected"] else "") for item in eth),
-        )
+        labels = []
+        for item in eth:
+            label = item["name"] + (" (up)" if item["connected"] else "")
+            if item.get("usbTether"):
+                label += " (USB tether)"
+            if item.get("metered"):
+                label += " (metered)"
+            labels.append(label)
+        add("interfaces", "Ethernet interfaces", "ok", ", ".join(labels))
+        metered_eth = [item for item in eth if item.get("metered")]
+        if metered_eth:
+            add(
+                "metered",
+                "Metered link",
+                "warn",
+                ", ".join(
+                    item["name"] + (" (USB tether)" if item.get("usbTether") else "") for item in metered_eth
+                )
+                + " is marked metered",
+                "Mobile/USB tethering data may be charged; prefer Wi-Fi or unlimited Ethernet for large transfers.",
+            )
         cabled = [item for item in eth if item.get("carrier")]
         add(
             "carrier",
@@ -1686,15 +2944,22 @@ def cmd_doctor(args) -> int:
     ]
     for device in split_active:
         name = device["name"]
+        profile = device["profile"]
         default_dev = (snap.get("default") or {}).get("dev")
-        status = "ok" if default_dev != name else "error"
-        add(
-            "split-" + name,
-            "Split routing on " + name,
-            status,
-            ("Wi-Fi keeps the default route" if status == "ok" else f"{name} still owns the default route"),
-            "" if status == "ok" else "Re-apply the profile; never-default did not stick.",
-        )
+        split_uplink = profile.get("mode") == "split" and profile.get("priority") == "ethernet"
+        if split_uplink:
+            status = "ok" if default_dev == name else "error"
+            detail = (
+                f"{name} carries the default route"
+                if status == "ok"
+                else f"{name} did not take the default route"
+            )
+            hint = "" if status == "ok" else "Re-apply the profile; the gateway or priority did not stick."
+        else:
+            status = "ok" if default_dev != name else "error"
+            detail = "Wi-Fi keeps the default route" if status == "ok" else f"{name} still owns the default route"
+            hint = "" if status == "ok" else "Re-apply the profile; never-default did not stick."
+        add("split-" + name, "Split routing on " + name, status, detail, hint)
         for route in device["profile"].get("routes", []):
             cidr = route.split()[0]
             present = any(row.get("dst") == cidr and row.get("dev") == name for row in snap.get("routes", []))
@@ -1787,6 +3052,11 @@ def main(argv: list[str] | None = None) -> int:
     p_snap = sub.add_parser("snapshot", help="Print live interfaces, profiles, routes and DNS as JSON")
     p_snap.add_argument("--light", action="store_true", help="Skip reachability probes")
     p_snap.add_argument("--heal", action="store_true", help="Re-pin the active profile's DNS in resolved")
+    p_snap.add_argument(
+        "--fallback",
+        action="store_true",
+        help="If no default route exists while a Splitwire profile is saved, bring Wi-Fi up as fallback",
+    )
 
     p_check = sub.add_parser("check", help="Validate a configuration without changing anything")
     add_spec_arguments(p_check)
@@ -1814,11 +3084,63 @@ def main(argv: list[str] | None = None) -> int:
 
     p_doctor = sub.add_parser("doctor", help="Run diagnostics")
 
+    p_wscan = sub.add_parser("wifi-scan", help="Scan Wi-Fi networks, including hidden access points")
+    p_wscan.add_argument("--cached", action="store_true", help="Use NetworkManager's cached scan (fast)")
+    p_wscan.add_argument("--no-profiles", dest="no_profiles", action="store_true",
+                         help="Skip saved Wi-Fi profile details (faster polling)")
+
+    p_wifi = sub.add_parser("wifi-apply", help="Connect to a Wi-Fi network (hidden SSIDs and static IPv4 supported)")
+    p_wifi.add_argument("--iface", default="", help="Wi-Fi interface, e.g. wlp0s20f3")
+    p_wifi.add_argument("--ssid", required=True)
+    p_wifi.add_argument("--security", default="wpa-psk", choices=WIFI_SECURITY)
+    p_wifi.add_argument("--password", default="", help="Prefer --password-stdin so the secret stays out of argv")
+    p_wifi.add_argument("--password-stdin", dest="password_stdin", action="store_true")
+    p_wifi.add_argument("--hidden", action="store_true", help="The SSID is not broadcast")
+    p_wifi.add_argument("--mode", default="dhcp", choices=("dhcp", "static"))
+    p_wifi.add_argument("--address", default="", help="Static IPv4 address, with or without /prefix")
+    p_wifi.add_argument("--prefix", default="auto", help="Prefix length when the address has none")
+    p_wifi.add_argument("--gateway", default="")
+    p_wifi.add_argument("--dns", default="", help="Comma separated DNS servers")
+    p_wifi.add_argument("--dns-search", dest="dns_search", default="", help="DNS search domains")
+    p_wifi.add_argument("--dns-all", dest="dns_all", action="store_true", help="Use this profile's DNS for all lookups")
+    p_wifi.add_argument("--routes", default="", help="Comma separated CIDRs, optionally 'CIDR next-hop'")
+    p_wifi.add_argument("--never-default", dest="never_default", action="store_true", help="Do not claim the default route")
+    p_wifi.add_argument("--metric", default=None, help="IPv4 route metric")
+    p_wifi.add_argument("--name", default="", help="Profile label (stored as splitwire/<label>)")
+    p_wifi.add_argument("--profile", default="", help="Edit this exact existing saved Wi-Fi profile in place")
+    p_wifi.add_argument("--keep-password", dest="keep_password", action="store_true",
+                        help="Update an existing profile without replacing its saved password")
+    p_wifi.add_argument("--no-autoconnect", dest="autoconnect", action="store_false")
+    p_wifi.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p_wifi.set_defaults(autoconnect=True)
+
+    p_wifi_ip = sub.add_parser("wifi-ip", help="Edit IPv4 (DHCP/static) on the active Wi-Fi connection")
+    p_wifi_ip.add_argument("--iface", default="", help="Wi-Fi interface (default: connected/first)")
+    p_wifi_ip.add_argument("--mode", default="static", choices=("dhcp", "static"))
+    p_wifi_ip.add_argument("--address", default="", help="Static IPv4 address, with or without /prefix")
+    p_wifi_ip.add_argument("--prefix", default="auto", help="Prefix length when the address has none")
+    p_wifi_ip.add_argument("--gateway", default="")
+    p_wifi_ip.add_argument("--dns", default="", help="Comma separated DNS servers")
+    p_wifi_ip.add_argument("--dns-search", dest="dns_search", default="", help="DNS search domains")
+    p_wifi_ip.add_argument("--dns-all", dest="dns_all", action="store_true", help="Use this profile's DNS for all lookups")
+    p_wifi_ip.add_argument("--routes", default="", help="Comma separated CIDRs, optionally 'CIDR next-hop'")
+    p_wifi_ip.add_argument("--never-default", dest="never_default", action="store_true", help="Do not claim the default route")
+    p_wifi_ip.add_argument("--metric", default=None, help="IPv4 route metric")
+    p_wifi_ip.add_argument("--dry-run", dest="dry_run", action="store_true")
+
+    p_wifi_revert = sub.add_parser("wifi-revert", help="Undo the last Wi-Fi apply, IPv4 edit or disconnect")
+    p_wifi_connect = sub.add_parser("wifi-connect", help="Connect an existing saved Wi-Fi profile without retyping its password")
+    p_wifi_connect.add_argument("--name", required=True)
+    p_wifi_profile = sub.add_parser("wifi-profile", help="Show full saved Wi-Fi profile config including password")
+    p_wifi_profile.add_argument("--name", required=True)
+    p_wifi_delete = sub.add_parser("wifi-delete", help="Delete any saved Wi-Fi profile")
+    p_wifi_delete.add_argument("--name", required=True)
+
     args = parser.parse_args(argv)
 
     try:
         if args.command == "snapshot":
-            out(snapshot(light=args.light, heal=args.heal))
+            out(snapshot(light=args.light, heal=args.heal, fallback=args.fallback))
             return 0
 
         if args.command == "check":
@@ -1869,6 +3191,10 @@ def main(argv: list[str] | None = None) -> int:
                 iface = snap["interfaces"][0]["name"] if snap["interfaces"] else ""
             if not iface:
                 return fail("No ethernet interface found.")
+            if any(item["name"] == iface for item in wifi_device_list()):
+                prev_iface, prev_active = active_wifi_connection()
+                if prev_active:
+                    save_wifi_last("down", iface, prev_active, False, None, prev_active, prev_iface)
             code, _, err = nm("device", "disconnect", iface, timeout=20)
             out({"ok": code == 0, "errors": [] if code == 0 else [err], "iface": iface})
             return 0 if code == 0 else 1
@@ -1878,6 +3204,53 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "doctor":
             return cmd_doctor(args)
+
+        if args.command == "wifi-scan":
+            out(wifi_scan(rescan=not args.cached, profiles=not args.no_profiles))
+            return 0
+
+        if args.command == "wifi-apply":
+            spec = vars(args).copy()
+            spec.pop("command", None)
+            password_stdin = spec.pop("password_stdin", False)
+            dry_run = spec.pop("dry_run", False)
+            if password_stdin:
+                spec["password"] = sys.stdin.readline().rstrip("\r\n")
+            if dry_run:
+                result = validate_wifi_spec(spec)
+                result["dryRun"] = True
+                result["applied"] = False
+                out(result)
+                return 0 if result["ok"] else 2
+            result = apply_wifi(spec)
+            out(result)
+            return 0 if result.get("ok") else 2
+
+        if args.command == "wifi-ip":
+            spec = vars(args).copy()
+            spec.pop("command", None)
+            dry_run = spec.pop("dry_run", False)
+            if dry_run:
+                result = validate_wifi_ip(spec)
+                result["dryRun"] = True
+                result["applied"] = False
+                out(result)
+                return 0 if result["ok"] else 2
+            result = apply_wifi_ip(spec)
+            out(result)
+            return 0 if result.get("ok") else 2
+
+        if args.command == "wifi-revert":
+            return cmd_wifi_revert(args)
+
+        if args.command == "wifi-connect":
+            return cmd_wifi_connect(args)
+
+        if args.command == "wifi-profile":
+            return cmd_wifi_profile(args)
+
+        if args.command == "wifi-delete":
+            return cmd_wifi_delete(args)
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # noqa: BLE001 - the plugin must get JSON, never a traceback

@@ -15,6 +15,7 @@ Item {
   property bool running: process.running
   property string stdoutText: ""
   property string stderrText: ""
+  property string inputText: ""
 
   signal line(string text)
   signal finished(int exitCode, string stdout, string stderr)
@@ -23,7 +24,7 @@ Item {
   property int _exitCode: -1
   property bool _exited: false
 
-  function start(command) {
+  function start(command, input) {
     if (process.running) return false
     drain.stop()
     _buffer = ""
@@ -31,6 +32,8 @@ Item {
     stderrText = ""
     _exitCode = -1
     _exited = false
+    inputText = input === undefined || input === null ? "" : String(input)
+    process.stdinEnabled = inputText !== ""
     process.command = command
     process.running = true
     return true
@@ -43,6 +46,12 @@ Item {
   Process {
     id: process
     command: []
+    stdinEnabled: false
+
+    onStarted: {
+      if (root.inputText !== "") process.write(root.inputText)
+      root.inputText = ""
+    }
 
     stdout: SplitParser {
       onRead: function(line) {
