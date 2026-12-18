@@ -44,6 +44,8 @@ Panel {
     function deleteProfile(name: string) { root.deleteProfile(name) }
     function loadProfile(name: string) { root.loadProfile(name) }
     function handOffDns() { root.handOffDns() }
+    function openWifi() { root.open(); root.openWifiPage() }
+    function closeWifi() { root.closeWifiPage() }
     function setPriority(which: string) {
       root.routePriority = String(which) === "ethernet" ? "ethernet" : "wifi"
       root.markEdited()
@@ -96,6 +98,63 @@ Panel {
   property bool noticeError: false
   property bool confirmDown: false
   property bool handingOffDns: false
+  property bool showDnsIpv6: false
+  property bool showEthernetIpv6: false
+  property bool showWifiInfoIpv6: false
+
+  // wi-fi
+  property string page: "ethernet"
+  property var wifi: ({})
+  property bool wifiScanning: false
+  property bool wifiScanQueued: false
+  property bool wifiScanFull: false
+  property bool wifiScanQueuedFull: false
+  property bool wifiAutoRescanned: false
+  property string wifiError: ""
+  property string wifiIface: ""
+  property string wifiSsid: ""
+  property string wifiSecurity: "wpa-psk"
+  property string wifiPassword: ""
+  property string wifiEap: "peap"
+  property string wifiIdentity: ""
+  property string wifiAnonymousIdentity: ""
+  property string wifiPhase2Auth: "mschapv2"
+  property string wifiCaCert: ""
+  property string wifiDomainSuffixMatch: ""
+  property bool wifiSystemCaCerts: true
+  property string wifiClientCert: ""
+  property string wifiPrivateKey: ""
+  property string wifiPrivateKeyPassword: ""
+  property bool wifiHidden: false
+  property bool wifiStatic: false
+  property string wifiAddress: ""
+  property string wifiGateway: ""
+  property string wifiDns: ""
+  property bool wifiBusy: false
+  property bool wifiFormOpen: false
+  property bool wifiAdvOpen: false
+  property bool wifiIpBusy: false
+  property string wifiNotice: ""
+  property bool wifiNoticeError: false
+  property string wifiIpNotice: ""
+  property bool wifiIpNoticeError: false
+  property string wifiSwitchingName: ""
+  property string wifiDeletingName: ""
+  property bool wifiConfirmDown: false
+  property bool wifiRevertBusy: false
+  property string wifiProfileLabel: ""
+  property bool wifiAutoconnect: true
+  property bool wifiKeepPassword: false
+  property string wifiRoutes: ""
+  property string wifiDnsSearch: ""
+  property bool wifiDnsAll: false
+  property bool wifiNoDefault: false
+  property bool wifiShowSaved: false
+  property string wifiEditingProfile: ""
+  property string wifiLoadedSavedName: ""
+  property string wifiEditingIface: ""
+  property string wifiSettingsLoading: ""
+  property bool wifiPasswordRevealed: false
 
   // --------------------------------------------------------------- live data
 
@@ -108,6 +167,28 @@ Panel {
     return list.length > 0 ? list[0] : null
   }
   readonly property var defaultRoute: snap.default || null
+  readonly property var systemDnsV4: {
+    var list = root.snap.dns && root.snap.dns.servers ? root.snap.dns.servers : []
+    return list.filter(function(server) { return String(server).indexOf(":") < 0 })
+  }
+  readonly property var systemDnsV6: {
+    var list = root.snap.dns && root.snap.dns.servers ? root.snap.dns.servers : []
+    return list.filter(function(server) { return String(server).indexOf(":") >= 0 })
+  }
+  readonly property bool ethernetHasIpv6: {
+    var list = root.interfaces || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].ipv6 && list[i].ipv6.length > 0) return true
+    }
+    return false
+  }
+  readonly property bool wifiHasIpv6: {
+    var device = root.wifiSelectedDevice
+    if (!device) return false
+    return !!((device.ipv6 && device.ipv6.length > 0)
+      || (device.gateway6 && String(device.gateway6) !== "")
+      || (device.dns6 && device.dns6.length > 0))
+  }
   readonly property var profileList: {
     var list = snap.profiles || []
     var result = []
@@ -219,6 +300,198 @@ Panel {
     return strings.t("hint.dnsNoDomain")
   }
 
+  // ------------------------------------------------------------------- wi-fi
+
+  readonly property var wifiDevices: wifi.devices || []
+  readonly property var wifiDeviceOptions: {
+    var options = []
+    var list = wifiDevices
+    for (var i = 0; i < list.length; i++) {
+      options.push({
+        value: list[i].name,
+        label: list[i].name + (list[i].connected ? " · " + strings.t("state.connected") : "")
+      })
+    }
+    return options
+  }
+  readonly property var wifiSelectedDevice: {
+    var list = wifiDevices
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === wifiIface) return list[i]
+    }
+    return list.length > 0 ? list[0] : null
+  }
+  readonly property var wifiNetworks: {
+    var list = wifi.networks || []
+    var result = []
+    for (var i = 0; i < list.length; i++) {
+      if (wifiIface === "" || list[i].device === wifiIface) result.push(list[i])
+    }
+    return result
+  }
+  // The active network already has its own card; keep it out of the list.
+  readonly property var wifiAvailableNetworks: {
+    var list = wifiNetworks
+    var result = []
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i].inUse) result.push(list[i])
+    }
+    return result
+  }
+  readonly property var wifiProfiles: wifi.profiles || []
+  readonly property var wifiProfileBySsid: {
+    var map = ({})
+    var list = wifiProfiles
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].ssid) map[list[i].ssid] = list[i]
+    }
+    return map
+  }
+  readonly property string wifiStatusText: {
+    if (wifiDevices.length === 0) {
+      if (wifiScanning) return strings.t("wifi.scanning")
+      return wifiError !== "" ? strings.t("wifi.scanError").arg(wifiError) : strings.t("wifi.noDevice")
+    }
+    var device = wifiSelectedDevice
+    if (!device) return strings.t("wifi.noDevice")
+    if (device.connected) return strings.t("wifi.connected").arg(device.ssid || device.connection || device.name)
+    return strings.t("wifi.notConnected")
+  }
+  readonly property string wifiDetailText: {
+    var device = wifiSelectedDevice
+    if (!device || !device.connected) return ""
+    var parts = []
+    if (device.ipv4 && device.ipv4.length > 0) parts.push(device.ipv4[0])
+    if (device.gateway) parts.push("gw " + device.gateway)
+    if (device.dns && device.dns.length > 0) parts.push("DNS " + device.dns.join(", "))
+    if (device.method === "manual") parts.push(strings.t("wifi.static"))
+    else if (device.method) parts.push(strings.t("wifi.dhcp"))
+    return parts.join(" · ")
+  }
+  readonly property var wifiParsedAddress: Model.parseAddress(wifiAddress)
+  readonly property int wifiEffectivePrefix: {
+    if (wifiParsedAddress.prefix !== null) return wifiParsedAddress.prefix
+    return Model.inferPrefix(wifiParsedAddress.ip, wifiGateway)
+  }
+  readonly property var wifiSubnet: wifiParsedAddress.ok
+    ? Model.subnetInfo(wifiParsedAddress.ip, wifiEffectivePrefix)
+    : null
+  readonly property string wifiSubnetHint: wifiSubnet
+    ? strings.t("hint.subnet").arg(wifiSubnet.first).arg(wifiSubnet.last)
+    : ""
+  readonly property bool wifiCanConnect: wifiSelectedDevice !== null && wifiSsid.trim() !== "" && !wifiBusy
+  readonly property bool wifiConnected: wifiSelectedDevice !== null && wifiSelectedDevice.connected === true
+  readonly property bool wifiCommandBusy: wifiCommandHelper.running
+  readonly property var wifiRollback: snap.wifiRollback || ({ available: false })
+  readonly property string wifiProfileHint: {
+    var target = Model.fitName(wifiProfileLabel.trim() || wifiSsid.trim() || "wifi", "wifi")
+    var exists = false
+    var list = wifi.profiles || []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === target) { exists = true; break }
+    }
+    return strings.t(exists ? "hint.profileUpdate" : "hint.profileCreate").arg(target)
+  }
+  readonly property bool internetFallbackActive: {
+    var def = root.defaultRoute
+    if (!root.wifiConnected || !def || !def.dev) return false
+    var eth = root.selectedDevice
+    if (!eth) return true
+    if (eth.name === def.dev) return false
+    return eth.carrier === false || eth.connected !== true || eth.state === "unavailable"
+  }
+  readonly property string internetFallbackText: strings.t("banner.fallback").arg(
+    root.defaultRoute && root.defaultRoute.dev ? root.defaultRoute.dev : ""
+  )
+  readonly property string wifiFormTitle: {
+    if (wifiFormOpen && wifiLoadedSavedName !== "") {
+      return strings.t("wifi.form.settingsTitle").arg(wifiSsid.trim() || wifiLoadedSavedName)
+    }
+    if (wifiHidden && wifiSsid.trim() === "") return strings.t("wifi.form.hiddenTitle")
+    var name = wifiSsid.trim() || (wifiSelectedDevice && wifiSelectedDevice.ssid) || ""
+    return name !== "" ? strings.t("wifi.form.title").arg(name) : strings.t("wifi.connect")
+  }
+  readonly property var wifiInfoRows: {
+    var device = wifiSelectedDevice
+    if (!device || !device.connected) return []
+    var rows = []
+    var freq = device.frequency || ""
+    var band = device.band || ""
+    var bandText = band !== "" && freq !== "" ? band + " (" + freq + ")" : (band || freq || "—")
+    rows.push({ label: strings.t("wifi.ssid"), value: device.ssid || "—" })
+    rows.push({ label: strings.t("wifi.info.bssid"), value: device.bssid || "—" })
+    rows.push({
+      label: strings.t("wifi.info.channel"),
+      value: device.channel !== undefined && device.channel !== null && String(device.channel) !== ""
+        ? String(device.channel)
+        : "—"
+    })
+    rows.push({ label: strings.t("wifi.info.band"), value: bandText })
+    rows.push({
+      label: strings.t("wifi.info.signal"),
+      value: device.signal !== undefined && device.signal !== null ? String(device.signal) + "%" : "—"
+    })
+    rows.push({ label: strings.t("wifi.security"), value: device.security ? String(device.security) : strings.t("wifi.open") })
+    if (device.rate && String(device.rate) !== "") rows.push({ label: strings.t("wifi.info.rate"), value: String(device.rate) })
+    rows.push({
+      label: strings.t("wifi.info.interface"),
+      value: device.name + (device.mac ? " · " + device.mac : "")
+    })
+    rows.push({ label: strings.t("label.profile"), value: device.connection || "—" })
+    var ipv6 = root.showWifiInfoIpv6
+    rows.push({ label: strings.t("label.address"), value: ipv6
+      ? (device.ipv6 && device.ipv6.length > 0 ? device.ipv6.join(", ") : "—")
+      : (device.ipv4 && device.ipv4.length > 0 ? device.ipv4.join(", ") : "—") })
+    rows.push({ label: strings.t("label.gateway"), value: ipv6 ? (device.gateway6 || "—") : (device.gateway || "—") })
+    rows.push({ label: strings.t("label.dns"), value: ipv6
+      ? (device.dns6 && device.dns6.length > 0 ? device.dns6.join(", ") : "—")
+      : (device.dns && device.dns.length > 0 ? device.dns.join(", ") : "—") })
+    var search = ipv6 ? device.dnsSearch6 : device.dnsSearch
+    if (search && search.length > 0) {
+      rows.push({ label: strings.t("label.search"), value: search.join(" ") })
+    }
+    var routes = ipv6 ? device.routes6 : device.routes
+    if (routes && routes.length > 0) {
+      rows.push({ label: strings.t("label.routes"), value: routes.join(", ") })
+    }
+    rows.push({
+      label: ipv6 ? strings.t("wifi.info.defaultRouteSetting") : strings.t("wifi.info.defaultRoute"),
+      value: (ipv6 ? device.neverDefault6 : device.neverDefault)
+        ? strings.t("wifi.info.neverDefault")
+        : strings.t("wifi.info.takesDefault")
+    })
+    var metric = ipv6 ? device.metric6 : device.metric
+    if (metric !== undefined && metric !== null && Number(metric) >= 0) {
+      rows.push({ label: strings.t("wifi.info.metric"), value: String(metric) })
+    }
+    var method = ipv6 ? device.method6 : device.method
+    rows.push({
+      label: strings.t("wifi.info.addressing"),
+      value: ipv6
+        ? (method === "manual" ? strings.t("wifi.static")
+          : (method === "auto" || method === "dhcp" ? strings.t("wifi.ipv6Auto")
+            : (method || "—")))
+        : (method === "manual" ? strings.t("wifi.static")
+          : (method ? strings.t("wifi.dhcp") : "—"))
+    })
+    return rows
+  }
+  readonly property string wifiLauncherSubtitle: {
+    if (wifiScanning && wifiDevices.length === 0) return strings.t("wifi.scanning")
+    var device = wifiSelectedDevice
+    if (device && device.connected) {
+      var mode = device.method === "manual"
+        ? strings.t("wifi.static")
+        : (device.method === "auto" ? strings.t("wifi.dhcpShort") : "")
+      return strings.t("state.connected") + (mode !== "" ? " · " + mode : "")
+    }
+    if (device) {
+      var count = wifiAvailableNetworks.length
+      return strings.t("wifi.notConnected") + (count > 0 ? " · " + strings.t("wifi.networkCount").arg(count) : "")
+    }
+    return strings.t("wifi.noDevice")
+  }
+
   readonly property string validationLine: {
     if (!selectedDevice) return strings.t("status.noInterface")
     if (checking) return strings.t("status.checking")
@@ -261,8 +534,20 @@ Panel {
   onOpenedChanged: {
     if (opened) {
       if (phase === "done" || phase === "restored") phase = "idle"
+      page = "ethernet"
+      wifiFormOpen = false
+      wifiAdvOpen = false
+      wifiNotice = ""
+      wifiIpNotice = ""
+      clearWifiSecret()
+      showDnsIpv6 = false
+      showEthernetIpv6 = false
+      showWifiInfoIpv6 = false
       root.refresh()
+      root.refreshWifi()
       focusTimer.restart()
+    } else {
+      clearWifiSecret()
     }
     confirmDown = false
   }
@@ -272,7 +557,11 @@ Panel {
     interval: Math.max(3, Number(root.setting("pollSeconds", 8))) * 1000
     running: Number(root.setting("pollSeconds", 8)) > 0
     repeat: true
-    onTriggered: if (!root.busy) root.refresh(true)
+    onTriggered: {
+      if (root.busy) return
+      root.refresh(true)
+      if (root.opened && root.page === "wifi" && !root.wifiFormOpen && !root.wifiScanning) root.refreshWifi()
+    }
   }
 
   // Focus after the layer surface has actually mapped. A callLater from the
@@ -325,6 +614,20 @@ Panel {
     onTriggered: root.confirmDown = false
   }
 
+  Timer {
+    id: wifiConfirmTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.wifiConfirmDown = false
+  }
+
+  Timer {
+    id: wifiDeleteConfirmTimer
+    interval: 3200
+    repeat: false
+    onTriggered: root.wifiDeletingName = ""
+  }
+
   // ------------------------------------------------------------------ helper
 
   function refresh(silent) {
@@ -333,7 +636,7 @@ Panel {
       return
     }
     scanning = !silent
-    scanHelper.start([helperPath, "snapshot", "--light", "--heal"])
+    scanHelper.start([helperPath, "snapshot", "--light", "--heal", "--fallback"])
   }
 
   function ensureInterface() {
@@ -397,6 +700,23 @@ Panel {
     return String(name || "").replace(/^splitwire\//, "")
   }
 
+  function wifiProfileSummary(profile) {
+    if (!profile) return ""
+    var bits = []
+    if (profile.mode === "static" && profile.address) bits.push(profile.address)
+    else bits.push(strings.t("wifi.dhcpShort"))
+    if (profile.hidden) bits.push(strings.t("wifi.hidden"))
+    if (profile.security === "sae") bits.push("WPA3")
+    else if (profile.security === "wpa-psk") bits.push("WPA2")
+    else if (profile.security === "wpa-eap") bits.push("WPA-Enterprise")
+    else if (profile.security === "none" || profile.security === "") bits.push(strings.t("wifi.open"))
+    else bits.push(String(profile.security).toUpperCase())
+    if (profile.routes && profile.routes.length > 0) bits.push(strings.t("wifi.profile.routes").arg(profile.routes.length))
+    if (profile.neverDefault) bits.push(strings.t("wifi.info.neverDefaultShort"))
+    if (profile.autoconnect === false) bits.push(strings.t("wifi.manual"))
+    return bits.join(" · ")
+  }
+
   function showNotice(text, isError) {
     notice = text
     noticeError = isError
@@ -427,6 +747,324 @@ Panel {
     deletingProfile = ""
     deletingName = name
     removeHelper.start([helperPath, "delete", name])
+  }
+
+  function refreshWifi(full, auto) {
+    if (wifiScanHelper.running) {
+      wifiScanQueued = true
+      wifiScanQueuedFull = wifiScanQueuedFull || full === true
+      return
+    }
+    wifiScanning = true
+    wifiError = ""
+    wifiScanFull = full === true
+    if (wifiScanFull && auto !== true) wifiAutoRescanned = false
+    var args = [helperPath, "wifi-scan"]
+    if (!wifiScanFull) args.push("--cached")
+    if (root.page !== "wifi") args.push("--no-profiles")
+    wifiScanHelper.start(args)
+  }
+
+  function openWifiPage() {
+    clearWifiSecret()
+    page = "wifi"
+    wifiFormOpen = false
+    wifiAdvOpen = false
+    wifiShowSaved = false
+    wifiNotice = ""
+    wifiIpNotice = ""
+    flick.contentY = 0
+    // Always refresh the scan when entering the Wi-Fi page; cached results are
+    // shown meanwhile and the full scan updates them automatically.
+    refreshWifi(true)
+  }
+
+  function clearWifiSecret() {
+    wifiPassword = ""
+    wifiPrivateKeyPassword = ""
+    wifiPasswordRevealed = false
+    wifiKeepPassword = false
+  }
+
+  function closeWifiPage() {
+    clearWifiSecret()
+    page = "ethernet"
+    wifiFormOpen = false
+    wifiAdvOpen = false
+    flick.contentY = 0
+  }
+
+  function resetWifiFormOptions() {
+    clearWifiSecret()
+    wifiProfileLabel = ""
+    wifiEditingProfile = ""
+    wifiLoadedSavedName = ""
+    wifiEditingIface = ""
+    wifiAutoconnect = true
+    wifiRoutes = ""
+    wifiDnsSearch = ""
+    wifiDnsAll = false
+    wifiNoDefault = false
+    wifiStatic = false
+    wifiAddress = ""
+    wifiGateway = ""
+    wifiDns = ""
+    wifiEap = "peap"
+    wifiIdentity = ""
+    wifiAnonymousIdentity = ""
+    wifiPhase2Auth = "mschapv2"
+    wifiCaCert = ""
+    wifiDomainSuffixMatch = ""
+    wifiSystemCaCerts = true
+    wifiClientCert = ""
+    wifiPrivateKey = ""
+  }
+
+  function pickWifiNetwork(network) {
+    if (!network) return
+    wifiNotice = ""
+    wifiFormOpen = true
+    resetWifiFormOptions()
+    if (network.hidden) {
+      wifiHidden = true
+      wifiSsid = ""
+      wifiSecurity = "wpa-psk"
+      wifiPassword = ""
+      return
+    }
+    wifiSsid = network.ssid || ""
+    wifiHidden = false
+    wifiSecurity = Model.wifiSecurityKey(network.security)
+    wifiPassword = ""
+  }
+
+  function openHiddenWifiForm() {
+    wifiNotice = ""
+    wifiFormOpen = true
+    resetWifiFormOptions()
+    wifiHidden = true
+    wifiSsid = ""
+    wifiSecurity = "wpa-psk"
+    wifiPassword = ""
+  }
+
+  function loadWifiProfile(profile) {
+    if (!profile) return
+    wifiNotice = ""
+    wifiIface = profile.iface || wifiIface
+    wifiSsid = profile.ssid || ""
+    wifiHidden = profile.hidden === true
+    wifiSecurity = profile.security === "sae" ? "sae"
+      : (profile.security === "wpa-eap" ? "wpa-eap"
+        : (profile.security === "none" ? "none" : "wpa-psk"))
+    wifiEap = profile.eap || "peap"
+    wifiIdentity = profile.identity || ""
+    wifiAnonymousIdentity = profile.anonymousIdentity || ""
+    wifiPhase2Auth = profile.phase2Auth || "mschapv2"
+    wifiCaCert = profile.caCert || ""
+    wifiDomainSuffixMatch = profile.domainSuffixMatch || ""
+    wifiSystemCaCerts = profile.systemCaCerts !== false
+    wifiClientCert = profile.clientCert || ""
+    wifiPrivateKey = profile.privateKey || ""
+    var savedPassword = String(profile.password || "")
+    wifiPassword = savedPassword
+    wifiPrivateKeyPassword = String(profile.privateKeyPassword || "")
+    wifiPasswordRevealed = false
+    wifiKeepPassword = savedPassword === "" && wifiSecurity !== "none"
+    wifiStatic = profile.mode === "static"
+    wifiAddress = profile.address || ""
+    wifiGateway = profile.gateway || ""
+    wifiDns = (profile.dns || []).join(", ")
+    wifiDnsSearch = (profile.dnsSearch || []).filter(function(domain) { return domain !== "~." }).join(" ")
+    wifiDnsAll = profile.dnsAll === true
+    wifiRoutes = (profile.routes || []).join(", ")
+    wifiNoDefault = profile.neverDefault === true
+    wifiAutoconnect = profile.autoconnect !== false
+    wifiEditingProfile = profile.managed === false ? String(profile.name || "") : ""
+    wifiProfileLabel = profile.managed === false ? "" : root.shortName(profile.name || "")
+    wifiLoadedSavedName = String(profile.name || "")
+    wifiEditingIface = String(profile.iface || "")
+    wifiFormOpen = true
+    wifiAdvOpen = false
+    flick.contentY = 0
+  }
+
+  function openWifiSettings(profile) {
+    if (!profile || !profile.name || wifiSettingsLoading !== "" || wifiBusy || wifiIpBusy || wifiFormOpen) return
+    wifiSettingsLoading = profile.name
+    wifiProfileHelper.start([helperPath, "wifi-profile", "--name", profile.name])
+  }
+
+  function revertWifi() {
+    if (!wifiRollback.available || wifiRevertBusy || busy) return
+    wifiRevertBusy = true
+    wifiNotice = ""
+    wifiIpNotice = ""
+    if (!wifiRevertHelper.start([helperPath, "wifi-revert"])) wifiRevertBusy = false
+  }
+
+  function closeWifiForm() {
+    clearWifiSecret()
+    wifiFormOpen = false
+    wifiNotice = ""
+    flick.contentY = 0
+  }
+
+  function toggleWifiAdvanced() {
+    wifiIpNotice = ""
+    wifiAdvOpen = !wifiAdvOpen
+    if (!wifiAdvOpen) return
+    var device = wifiSelectedDevice
+    if (!device || !device.connected) return
+    wifiStatic = device.method === "manual"
+    wifiAddress = device.ipv4 && device.ipv4.length > 0 ? device.ipv4[0] : ""
+    wifiGateway = device.gateway || ""
+    wifiDns = device.dns && device.dns.length > 0 ? device.dns.join(", ") : ""
+    wifiDnsSearch = (device.dnsSearch || []).filter(function(domain) { return domain !== "~." }).join(" ")
+    wifiDnsAll = device.dnsAll === true
+    wifiRoutes = (device.routes || []).join(", ")
+    wifiNoDefault = device.neverDefault === true
+  }
+
+  function applyWifiIp() {
+    if (!wifiConnected || wifiIpBusy) return
+    wifiIpBusy = true
+    wifiIpNotice = ""
+    wifiIpNoticeError = false
+    var args = [
+      helperPath, "wifi-ip",
+      "--iface", wifiIface,
+      "--mode", wifiStatic ? "static" : "dhcp"
+    ]
+    if (wifiStatic) {
+      if (wifiAddress.trim() !== "") args.push("--address", wifiAddress.trim())
+      if (wifiGateway.trim() !== "") args.push("--gateway", wifiGateway.trim())
+    }
+    if (wifiDns.trim() !== "") {
+      args.push("--dns", wifiDns.trim())
+      if (wifiDnsSearch.trim() !== "") args.push("--dns-search", wifiDnsSearch.trim())
+      if (wifiDnsAll) args.push("--dns-all")
+    }
+    if (wifiRoutes.trim() !== "") args.push("--routes", wifiRoutes.trim())
+    if (wifiNoDefault) args.push("--never-default")
+    var started = wifiIpHelper.start(args)
+    if (!started) wifiIpBusy = false
+  }
+
+  function runWifiCommand(action, name, command) {
+    if (wifiCommandHelper.running) return false
+    wifiCommandHelper.action = action
+    wifiCommandHelper.profileName = name
+    return wifiCommandHelper.start(command)
+  }
+
+  function switchWifiProfile(name) {
+    if (!name || wifiSwitchingName !== "" || wifiBusy || wifiIpBusy || wifiFormOpen) return
+    wifiSwitchingName = name
+    wifiNotice = ""
+    if (!runWifiCommand("switch", name, [helperPath, "activate", "--name", name])) wifiSwitchingName = ""
+  }
+
+  function connectSavedWifi(profile) {
+    if (!profile || !profile.name || wifiSwitchingName !== "" || wifiBusy || wifiIpBusy || wifiFormOpen) return
+    wifiSwitchingName = profile.name
+    wifiNotice = ""
+    if (!runWifiCommand("connect", profile.name, [helperPath, "wifi-connect", "--name", profile.name])) {
+      wifiSwitchingName = ""
+    }
+  }
+
+  function deleteLoadedWifi() {
+    var name = wifiLoadedSavedName
+    if (!name || wifiBusy || wifiIpBusy || wifiCommandHelper.running) return
+    if (wifiDeletingName !== name) {
+      wifiDeletingName = name
+      wifiDeleteConfirmTimer.restart()
+      return
+    }
+    wifiDeletingName = ""
+    wifiNotice = ""
+    runWifiCommand("delete", name, [helperPath, "wifi-delete", "--name", name])
+  }
+
+  function disconnectWifi() {
+    if (!wifiConnected || wifiBusy || wifiIpBusy || wifiCommandHelper.running) return
+    if (!wifiConfirmDown) {
+      wifiConfirmDown = true
+      wifiConfirmTimer.restart()
+      return
+    }
+    wifiConfirmDown = false
+    wifiNotice = ""
+    runWifiCommand("down", "", [helperPath, "down", "--iface", wifiIface])
+  }
+
+  function connectWifi() {
+    if (!wifiCanConnect) return
+    wifiBusy = true
+    wifiNotice = ""
+    wifiNoticeError = false
+    var args = [
+      helperPath, "wifi-apply",
+      "--iface", wifiIface,
+      "--ssid", wifiSsid.trim(),
+      "--security", wifiSecurity,
+      "--mode", wifiStatic ? "static" : "dhcp"
+    ]
+    if (wifiEditingProfile !== "") args.push("--profile", wifiEditingProfile)
+    else if (wifiProfileLabel.trim() !== "") args.push("--name", wifiProfileLabel.trim())
+    if (wifiSecurity === "wpa-eap") {
+      args.push("--eap", wifiEap)
+      if (wifiIdentity.trim() !== "") args.push("--identity", wifiIdentity.trim())
+      if (wifiAnonymousIdentity.trim() !== "") args.push("--anonymous-identity", wifiAnonymousIdentity.trim())
+      if (wifiEap !== "tls") args.push("--phase2-auth", wifiPhase2Auth)
+      if (wifiCaCert.trim() !== "") args.push("--ca-cert", wifiCaCert.trim())
+      if (wifiDomainSuffixMatch.trim() !== "") args.push("--domain-suffix-match", wifiDomainSuffixMatch.trim())
+      if (!wifiSystemCaCerts) args.push("--no-system-ca-certs")
+      if (wifiEap === "tls") {
+        if (wifiClientCert.trim() !== "") args.push("--client-cert", wifiClientCert.trim())
+        if (wifiPrivateKey.trim() !== "") args.push("--private-key", wifiPrivateKey.trim())
+      }
+    }
+    if (wifiHidden) args.push("--hidden")
+    if (wifiStatic) {
+      if (wifiAddress.trim() !== "") args.push("--address", wifiAddress.trim())
+      if (wifiGateway.trim() !== "") args.push("--gateway", wifiGateway.trim())
+    }
+    if (wifiDns.trim() !== "") {
+      args.push("--dns", wifiDns.trim())
+      if (wifiDnsSearch.trim() !== "") args.push("--dns-search", wifiDnsSearch.trim())
+      if (wifiDnsAll) args.push("--dns-all")
+    }
+    if (wifiRoutes.trim() !== "") args.push("--routes", wifiRoutes.trim())
+    if (wifiNoDefault) args.push("--never-default")
+    if (!wifiAutoconnect) args.push("--no-autoconnect")
+    var input = ""
+    if (wifiSecurity === "wpa-eap") {
+      if (wifiEap !== "tls") {
+        if (wifiKeepPassword && wifiPassword === "") {
+          args.push("--keep-password")
+        } else {
+          args.push("--password-stdin")
+          input += wifiPassword + "\n"
+        }
+      }
+      if (wifiEap === "tls" && wifiPrivateKeyPassword !== "") {
+        args.push("--private-key-password-stdin")
+        input += wifiPrivateKeyPassword + "\n"
+      }
+    } else if (wifiSecurity !== "none") {
+      if (wifiKeepPassword && wifiPassword === "") {
+        args.push("--keep-password")
+      } else {
+        args.push("--password-stdin")
+        input = wifiPassword + "\n"
+      }
+    }
+    var started = wifiApplyHelper.start(args, input)
+    wifiPassword = ""
+    wifiPrivateKeyPassword = ""
+    if (!started) wifiBusy = false
   }
 
   function markEdited() {
@@ -587,6 +1225,10 @@ Panel {
         root.ensureInterface()
         if (firstLoad || !root.formDirty) root.hydrate(false)
         if (root.opened && !root.checking) root.runCheck()
+        var fallback = data.fallback || {}
+        if (root.opened && fallback.needed === true && fallback.ok === true) {
+          root.showNotice(strings.t("notice.fallback").arg(fallback.default || ""), false)
+        }
       }
       if (root.scanQueued) {
         root.scanQueued = false
@@ -734,6 +1376,162 @@ Panel {
     }
   }
 
+  Helper {
+    id: wifiScanHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.wifiScanning = false
+      var payload = root.lastJson(stdout)
+      if (!payload || payload.devices === undefined) {
+        root.wifiError = stderr !== "" ? stderr : strings.t("error.helper")
+      } else {
+        root.wifi = payload
+        root.wifiError = payload.errors && payload.errors.length > 0 ? String(payload.errors[0]) : ""
+        var list = payload.devices || []
+        var exists = false
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].name === root.wifiIface) exists = true
+        }
+        if (!exists) {
+          var pick = ""
+          for (var j = 0; j < list.length; j++) {
+            if (list[j].connected) { pick = list[j].name; break }
+          }
+          if (pick === "" && list.length > 0) pick = list[0].name
+          root.wifiIface = pick
+        }
+      }
+      if (root.wifiScanQueued) {
+        var queuedFull = root.wifiScanQueuedFull
+        root.wifiScanQueued = false
+        root.wifiScanQueuedFull = false
+        root.refreshWifi(queuedFull)
+      } else if (!root.wifiScanFull && root.wifiNetworks.length === 0 && root.wifiDevices.length > 0 && !root.wifiAutoRescanned) {
+        root.wifiAutoRescanned = true
+        root.refreshWifi(true, true)
+      } else if (root.wifiNetworks.length > 0) {
+        root.wifiAutoRescanned = false
+      }
+    }
+  }
+
+  Helper {
+    id: wifiApplyHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.wifiBusy = false
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok) {
+        var ssid = payload.derived && payload.derived.ssid ? payload.derived.ssid : root.wifiSsid
+        root.wifiNotice = strings.t("wifi.notice.connected").arg(ssid)
+        root.wifiNoticeError = false
+        root.wifiFormOpen = false
+        root.wifiAdvOpen = false
+        root.clearWifiSecret()
+        root.flick.contentY = 0
+        root.refreshWifi()
+        root.refresh(true)
+      } else {
+        root.wifiNotice = payload && payload.errors && payload.errors.length > 0
+          ? String(payload.errors[0])
+          : (stderr || strings.t("notice.failed"))
+        root.wifiNoticeError = true
+      }
+    }
+  }
+
+  Helper {
+    id: wifiCommandHelper
+    property string action: ""
+    property string profileName: ""
+    onFinished: function(exitCode, stdout, stderr) {
+      var action = wifiCommandHelper.action
+      var name = wifiCommandHelper.profileName
+      root.wifiSwitchingName = ""
+      wifiCommandHelper.action = ""
+      wifiCommandHelper.profileName = ""
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok) {
+        if (action === "switch") root.wifiNotice = strings.t("notice.switched").arg(root.shortName(name))
+        else if (action === "connect") root.wifiNotice = strings.t("wifi.notice.connected").arg(name)
+        else if (action === "delete") {
+          root.wifiNotice = strings.t("notice.deleted").arg(root.shortName(name))
+          root.wifiFormOpen = false
+          root.wifiEditingProfile = ""
+          root.wifiLoadedSavedName = ""
+          root.clearWifiSecret()
+          root.flick.contentY = 0
+        }
+        else root.wifiNotice = strings.t("notice.disconnected")
+        root.wifiNoticeError = false
+        root.wifiAdvOpen = false
+        root.wifiConfirmDown = false
+        root.wifiIpNotice = ""
+        root.refreshWifi()
+        root.refresh(true)
+      } else {
+        root.wifiNotice = payload && payload.errors && payload.errors.length > 0
+          ? String(payload.errors[0])
+          : (stderr || strings.t("notice.failed"))
+        root.wifiNoticeError = true
+      }
+    }
+  }
+
+  Helper {
+    id: wifiIpHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.wifiIpBusy = false
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok) {
+        root.wifiIpNotice = strings.t("wifi.notice.ipApplied")
+        root.wifiIpNoticeError = false
+        root.refreshWifi()
+        root.refresh(true)
+      } else {
+        root.wifiIpNotice = payload && payload.errors && payload.errors.length > 0
+          ? String(payload.errors[0])
+          : (stderr || strings.t("notice.failed"))
+        root.wifiIpNoticeError = true
+      }
+    }
+  }
+
+  Helper {
+    id: wifiProfileHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.wifiSettingsLoading = ""
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok && payload.profile) root.loadWifiProfile(payload.profile)
+      else {
+        root.wifiNotice = payload && payload.errors && payload.errors.length > 0
+          ? String(payload.errors[0])
+          : (stderr || strings.t("notice.failed"))
+        root.wifiNoticeError = true
+      }
+    }
+  }
+
+  Helper {
+    id: wifiRevertHelper
+    onFinished: function(exitCode, stdout, stderr) {
+      root.wifiRevertBusy = false
+      var payload = root.lastJson(stdout)
+      if (payload && payload.ok) {
+        root.wifiNotice = strings.t("wifi.notice.reverted")
+        root.wifiNoticeError = false
+        root.wifiAdvOpen = false
+        root.wifiConfirmDown = false
+        root.wifiIpNotice = ""
+        root.refreshWifi()
+        root.refresh(true)
+      } else {
+        root.wifiNotice = payload && payload.errors && payload.errors.length > 0
+          ? String(payload.errors[0])
+          : (stderr || strings.t("notice.failed"))
+        root.wifiNoticeError = true
+      }
+    }
+  }
+
   // --------------------------------------------------------------------- bar
 
   BarSlot {
@@ -772,8 +1570,10 @@ Panel {
         return Math.max(Style.space(260), cap)
       }
 
-      height: Math.min(panelColumn.implicitHeight, maxHeight)
-      contentHeight: panelColumn.implicitHeight
+      // Same card height on both pages: the main form fills the cap, and the
+      // Wi-Fi page matches it (scrolling only when its content runs longer).
+      height: maxHeight
+      contentHeight: pageHost.height
       clip: true
       boundsBehavior: Flickable.StopAtBounds
       interactive: contentHeight > height
@@ -792,10 +1592,18 @@ Panel {
         height: Math.max(Style.space(28), flick.visibleArea.heightRatio * flick.height)
       }
 
-      ColumnLayout {
-        id: panelColumn
+      Item {
+        id: pageHost
         width: flick.width
-        spacing: Style.spacing.md
+        height: root.page === "wifi"
+          ? Math.max(flick.height, wifiColumn.implicitHeight)
+          : panelColumn.implicitHeight
+
+        ColumnLayout {
+          id: panelColumn
+          width: pageHost.width
+          visible: root.page === "ethernet"
+          spacing: Style.spacing.md
 
         // ------------------------------------------------------------ header
 
@@ -866,121 +1674,155 @@ Panel {
             iconSpinning: root.scanning
             tooltipText: strings.t("action.refresh")
             horizontalPadding: Style.spacing.sm
-            onClicked: root.refresh()
+            onClicked: {
+              root.refresh()
+              root.refreshWifi(true)
+            }
           }
         }
 
         PanelSeparator { Layout.fillWidth: true; foreground: Commons.Color.popups.text }
 
-        // -------------------------------------------------------- interfaces
+        // ---------------------------------------------------------------- wi-fi
 
         PanelSectionHeader {
           Layout.fillWidth: true
-          text: strings.t("section.ethernet")
+          text: strings.t("section.wifi")
           foreground: Commons.Color.popups.text
         }
 
-        Repeater {
-          model: root.interfaces
+        Rectangle {
+          id: wifiLauncher
+          Layout.fillWidth: true
+          implicitHeight: Style.space(52)
+          radius: Style.cornerRadius
+          color: launcherHover.hovered
+            ? Util.alpha(Commons.Color.popups.text, 0.06)
+            : Util.alpha(Commons.Color.accent, 0.05)
+          border.width: 1
+          border.color: Util.alpha(Commons.Color.accent, 0.18)
 
-          delegate: Rectangle {
-            id: ifaceRow
-            Layout.fillWidth: true
-            implicitHeight: Style.space(44)
-            radius: Style.cornerRadius
-            color: modelData.name === root.selectedIface
-              ? Util.alpha(Commons.Color.accent, 0.10)
-              : (ifaceHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
-            border.width: 1
-            border.color: modelData.name === root.selectedIface
-              ? Util.alpha(Commons.Color.accent, 0.28)
-              : "transparent"
+          Behavior on color { ColorAnimation { duration: Style.duration(140) } }
 
-            Behavior on color { ColorAnimation { duration: Style.duration(140) } }
-            Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            spacing: Style.spacing.sm
 
-            RowLayout {
-              anchors.fill: parent
-              anchors.leftMargin: Style.spacing.controlPaddingX
-              anchors.rightMargin: Style.spacing.controlPaddingX
-              spacing: Style.spacing.md
+            Rectangle {
+              width: Style.space(7)
+              height: width
+              radius: width / 2
+              color: root.wifiConnected ? Commons.Color.accent : Commons.Color.muted
+              Layout.alignment: Qt.AlignVCenter
+            }
 
-              Rectangle {
-                width: Style.space(7)
-                height: width
-                radius: width / 2
-                color: modelData.carrier === false
-                  ? Commons.Color.warning
-                  : (modelData.connected ? Commons.Color.accent : Commons.Color.muted)
-                Layout.alignment: Qt.AlignVCenter
-                Behavior on color { ColorAnimation { duration: Style.duration(180) } }
-              }
+            Text {
+              textFormat: Text.PlainText
+              text: "\u{F05A9}"
+              color: root.wifiConnected ? Commons.Color.accent : Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              Layout.alignment: Qt.AlignVCenter
+            }
 
-              ColumnLayout {
-                spacing: 0
+            ColumnLayout {
+              spacing: 0
+              Layout.fillWidth: true
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.wifiSelectedDevice && root.wifiSelectedDevice.connected
+                  ? (root.wifiSelectedDevice.ssid || root.wifiSelectedDevice.connection || root.wifiSelectedDevice.name)
+                  : strings.t("wifi.pageTitle")
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                elide: Text.ElideRight
                 Layout.fillWidth: true
-                Text {
-                  textFormat: Text.PlainText
-                  text: modelData.name
-                  color: Commons.Color.popups.text
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.body
-                  font.bold: true
-                }
-                Text {
-                  textFormat: Text.PlainText
-                  text: {
-                    var parts = []
-                    parts.push(modelData.carrier === false ? strings.t("state.cable") : (modelData.connected ? strings.t("state.connected") : strings.t("state.disconnected")))
-                    if (modelData.driver) parts.push(modelData.driver)
-                    if (modelData.speed) parts.push(Model.formatSpeed(modelData.speed))
-                    return parts.join(" · ")
-                  }
-                  color: Commons.Color.muted
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
-                  Layout.fillWidth: true
-                }
               }
 
               Text {
                 textFormat: Text.PlainText
-                text: modelData.ipv4 && modelData.ipv4.length > 0 ? modelData.ipv4[0] : "—"
-                color: modelData.ipv4 && modelData.ipv4.length > 0 ? Commons.Color.popups.text : Commons.Color.muted
+                text: root.wifiLauncherSubtitle
+                color: Commons.Color.muted
                 font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                Layout.alignment: Qt.AlignVCenter
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                Layout.fillWidth: true
               }
             }
 
-            HoverHandler { id: ifaceHover }
-
-            TapHandler {
-              onTapped: {
-                if (root.busy) return
-                if (root.selectedIface !== modelData.name) {
-                  root.selectedIface = modelData.name
-                  root.loadedProfileName = ""
-                  root.formDirty = false
-                  root.confirmDown = false
-                  root.hydrate(true)
-                  root.runCheck()
-                }
-              }
+            Text {
+              visible: root.wifiSelectedDevice && root.wifiSelectedDevice.ipv4 && root.wifiSelectedDevice.ipv4.length > 0
+              textFormat: Text.PlainText
+              text: root.wifiSelectedDevice && root.wifiSelectedDevice.ipv4 && root.wifiSelectedDevice.ipv4.length > 0
+                ? root.wifiSelectedDevice.ipv4[0]
+                : ""
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              Layout.alignment: Qt.AlignVCenter
             }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\u{F0142}"
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              Layout.alignment: Qt.AlignVCenter
+            }
+          }
+
+          HoverHandler { id: launcherHover }
+
+          TapHandler {
+            onTapped: root.openWifiPage()
           }
         }
 
-        Text {
+        Rectangle {
           Layout.fillWidth: true
-          visible: root.interfaces.length === 0
-          textFormat: Text.PlainText
-          text: root.scanFailed && root.scanError !== "" ? root.scanError : strings.t("status.noInterface")
-          color: root.scanFailed ? Commons.Color.urgent : Commons.Color.muted
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
+          visible: root.internetFallbackActive
+          implicitHeight: fallbackBanner.implicitHeight + Style.spacing.sm * 2
+          radius: Style.cornerRadius
+          color: Util.alpha(Commons.Color.warning, 0.10)
+          border.width: 1
+          border.color: Util.alpha(Commons.Color.warning, 0.32)
+
+          RowLayout {
+            id: fallbackBanner
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            anchors.topMargin: Style.spacing.sm
+            anchors.bottomMargin: Style.spacing.sm
+            spacing: Style.spacing.sm
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\u{F0026}"
+              color: Commons.Color.warning
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: root.internetFallbackText
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+          }
         }
 
         // ---------------------------------------------------- saved profiles
@@ -1153,13 +1995,174 @@ Panel {
           }
         }
 
-        // ------------------------------------------------------------- form
+        // --------------------------------------------------------- ethernet
 
         PanelSeparator {
           Layout.fillWidth: true
           foreground: Commons.Color.popups.text
           visible: root.phase === "idle"
         }
+
+        // -------------------------------------------------------- interfaces
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.spacing.sm
+
+          PanelSectionHeader {
+            Layout.fillWidth: true
+            text: strings.t("section.ethernet")
+            foreground: Commons.Color.popups.text
+          }
+
+          Ipv4Ipv6Button {
+            visible: root.ethernetHasIpv6
+            ipv6Shown: root.showEthernetIpv6
+            ipv4Tooltip: "Show IPv4 addresses"
+            ipv6Tooltip: "Show IPv6 addresses"
+            onToggled: root.showEthernetIpv6 = !root.showEthernetIpv6
+          }
+        }
+
+        Repeater {
+          model: root.interfaces
+
+          delegate: Rectangle {
+            id: ifaceRow
+            readonly property string linkAddress: {
+              if (root.showEthernetIpv6) {
+                return modelData.ipv6Primary || (modelData.ipv6 && modelData.ipv6.length > 0 ? modelData.ipv6[0] : "")
+              }
+              return modelData.ipv4 && modelData.ipv4.length > 0 ? modelData.ipv4[0] : ""
+            }
+            Layout.fillWidth: true
+            implicitHeight: Style.space(44)
+            radius: Style.cornerRadius
+            color: modelData.name === root.selectedIface
+              ? Util.alpha(Commons.Color.accent, 0.10)
+              : (ifaceHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
+            border.width: 1
+            border.color: modelData.name === root.selectedIface
+              ? Util.alpha(Commons.Color.accent, 0.28)
+              : "transparent"
+
+            Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+            Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.spacing.controlPaddingX
+              anchors.rightMargin: Style.spacing.controlPaddingX
+              spacing: Style.spacing.md
+
+              Rectangle {
+                width: Style.space(7)
+                height: width
+                radius: width / 2
+                color: modelData.carrier === false
+                  ? Commons.Color.warning
+                  : (modelData.connected ? Commons.Color.accent : Commons.Color.muted)
+                Layout.alignment: Qt.AlignVCenter
+                Behavior on color { ColorAnimation { duration: Style.duration(180) } }
+              }
+
+              ColumnLayout {
+                spacing: 0
+                Layout.fillWidth: true
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.name
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: {
+                    var parts = []
+                    parts.push(modelData.carrier === false ? strings.t("state.cable") : (modelData.connected ? strings.t("state.connected") : strings.t("state.disconnected")))
+                    if (modelData.driver) parts.push(modelData.driver)
+                    if (modelData.speed) parts.push(Model.formatSpeed(modelData.speed))
+                    return parts.join(" · ")
+                  }
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  Layout.fillWidth: true
+                }
+              }
+
+              Rectangle {
+                visible: modelData.usbTether === true || modelData.metered === true
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: linkBadge.implicitWidth + Style.spacing.sm * 2
+                implicitHeight: Style.space(18)
+                radius: height / 2
+                color: Util.alpha(Commons.Color.warning, 0.12)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.warning, 0.32)
+
+                Text {
+                  id: linkBadge
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: {
+                    var labels = []
+                    if (modelData.usbTether === true) labels.push(strings.t("label.usbTether"))
+                    if (modelData.metered === true) labels.push(strings.t("label.metered"))
+                    return labels.join(" · ")
+                  }
+                  color: Commons.Color.warning
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+
+              Text {
+                Layout.maximumWidth: Style.space(170)
+                textFormat: Text.PlainText
+                text: ifaceRow.linkAddress !== "" ? ifaceRow.linkAddress : "—"
+                color: ifaceRow.linkAddress !== "" ? Commons.Color.popups.text : Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+                Layout.alignment: Qt.AlignVCenter
+              }
+            }
+
+            HoverHandler { id: ifaceHover }
+
+            TapHandler {
+              onTapped: {
+                if (root.busy) return
+                if (root.selectedIface !== modelData.name) {
+                  root.selectedIface = modelData.name
+                  root.loadedProfileName = ""
+                  root.formDirty = false
+                  root.confirmDown = false
+                  root.hydrate(true)
+                  root.runCheck()
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.interfaces.length === 0
+          textFormat: Text.PlainText
+          text: root.scanFailed && root.scanError !== "" ? root.scanError : strings.t("status.noInterface")
+          color: root.scanFailed ? Commons.Color.urgent : Commons.Color.muted
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        // ------------------------------------------------------------- form
 
         ColumnLayout {
           Layout.fillWidth: true
@@ -1776,15 +2779,25 @@ Panel {
               Layout.fillWidth: true
               textFormat: Text.PlainText
               text: {
+                if (root.showDnsIpv6) {
+                  return root.systemDnsV6.length > 0 ? root.systemDnsV6.join(", ") : strings.t("status.noDns")
+                }
+                if (root.systemDnsV4.length > 0) return root.systemDnsV4.join(", ")
                 var link = root.selectedDevice && root.selectedDevice.dns ? root.selectedDevice.dns : []
-                var system = root.snap.dns && root.snap.dns.servers ? root.snap.dns.servers : []
-                if (link.length > 0) return link.join(", ")
-                return system.length > 0 ? system.join(", ") : strings.t("status.noDns")
+                return link.length > 0 ? link.join(", ") : strings.t("status.noDns")
               }
               color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
               elide: Text.ElideRight
+            }
+
+            Ipv4Ipv6Button {
+              visible: root.systemDnsV6.length > 0
+              ipv6Shown: root.showDnsIpv6
+              ipv4Tooltip: "Show IPv4 DNS"
+              ipv6Tooltip: "Show IPv6 DNS"
+              onToggled: root.showDnsIpv6 = !root.showDnsIpv6
             }
           }
         }
@@ -1813,6 +2826,1088 @@ Panel {
             foreground: root.confirmDown ? Commons.Color.urgent : Commons.Color.popups.text
             accent: Commons.Color.urgent
             onClicked: root.disconnectNow()
+          }
+        }
+        }
+
+        // ------------------------------------------------------------ wifi page
+
+        ColumnLayout {
+          id: wifiColumn
+          width: pageHost.width
+          height: pageHost.height
+          visible: root.page === "wifi"
+          spacing: Style.spacing.md
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.spacing.sm
+
+            Button {
+              text: ""
+              iconText: "\u{F004D}"
+              tooltipText: strings.t("wifi.back")
+              horizontalPadding: Style.spacing.sm
+              bordered: true
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: {
+                if (root.wifiFormOpen) root.closeWifiForm()
+                else if (root.wifiAdvOpen) root.toggleWifiAdvanced()
+                else root.closeWifiPage()
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\u{F05A9}"
+              color: Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.heading
+            }
+
+            ColumnLayout {
+              spacing: 0
+              Layout.fillWidth: true
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.wifiFormOpen ? root.wifiFormTitle : strings.t("wifi.pageTitle")
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.wifiFormOpen ? strings.t("wifi.form.tagline") : strings.t("wifi.pageTagline")
+                color: Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+              }
+            }
+
+            Button {
+              Layout.alignment: Qt.AlignVCenter
+              text: ""
+              iconText: "\u{F0450}"
+              iconSpinning: root.wifiScanning
+              enabled: !root.wifiScanning
+              tooltipText: strings.t("wifi.refresh")
+              horizontalPadding: Style.spacing.sm
+              onClicked: root.refreshWifi(true)
+            }
+          }
+
+          PanelSeparator { Layout.fillWidth: true; foreground: Commons.Color.popups.text }
+
+          // Connection form (visible network, hidden network, or add-hidden flow)
+          ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: Style.spacing.sm
+            visible: root.wifiFormOpen
+
+            Field {
+              Layout.fillWidth: true
+              label: strings.t("wifi.ssid")
+              placeholder: strings.t("wifi.placeholder.ssid")
+              value: root.wifiSsid
+              hint: root.wifiHidden ? strings.t("wifi.hiddenFieldHint") : strings.t("wifi.hintPick")
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiSsid = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Toggle {
+              Layout.fillWidth: true
+              label: strings.t("wifi.hidden")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.wifiHidden
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: {
+                root.wifiHidden = !root.wifiHidden
+                root.wifiNotice = ""
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              label: strings.t("wifi.security")
+              value: root.wifiSecurity
+              options: [
+                { value: "wpa-psk", label: strings.t("wifi.sec.psk") },
+                { value: "sae", label: strings.t("wifi.sec.sae") },
+                { value: "wpa-eap", label: strings.t("wifi.sec.eap") },
+                { value: "none", label: strings.t("wifi.sec.none") }
+              ]
+              foreground: Commons.Color.popups.text
+              onChanged: function(value) {
+                root.wifiSecurity = value
+                if (value === "none") root.clearWifiSecret()
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.eap")
+              value: root.wifiEap
+              options: [
+                { value: "peap", label: strings.t("wifi.eap.peap") },
+                { value: "ttls", label: strings.t("wifi.eap.ttls") },
+                { value: "tls", label: strings.t("wifi.eap.tls") }
+              ]
+              foreground: Commons.Color.popups.text
+              onChanged: function(value) {
+                root.wifiEap = value
+                if (value === "ttls") root.wifiPhase2Auth = "mschapv2"
+                root.wifiNotice = ""
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              textFormat: Text.PlainText
+              text: strings.t("wifi.hintEap")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.identity")
+              placeholder: strings.t("wifi.placeholder.identity")
+              value: root.wifiIdentity
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiIdentity = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap !== "tls"
+              label: strings.t("wifi.anonymousIdentity")
+              placeholder: strings.t("wifi.placeholder.anonymousIdentity")
+              value: root.wifiAnonymousIdentity
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiAnonymousIdentity = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap !== "tls"
+              label: strings.t("wifi.phase2Auth")
+              value: root.wifiPhase2Auth
+              options: root.wifiEap === "ttls"
+                ? [
+                    { value: "mschapv2", label: "MSCHAPv2" },
+                    { value: "pap", label: "PAP" },
+                    { value: "chap", label: "CHAP" },
+                    { value: "mschap", label: "MSCHAP" }
+                  ]
+                : [
+                    { value: "mschapv2", label: "MSCHAPv2" },
+                    { value: "gtc", label: "GTC" },
+                    { value: "md5", label: "MD5" },
+                    { value: "tls", label: "TLS" }
+                  ]
+              foreground: Commons.Color.popups.text
+              onChanged: function(value) { root.wifiPhase2Auth = value }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.caCert")
+              placeholder: strings.t("wifi.placeholder.caCert")
+              hint: strings.t("wifi.hintCaCert")
+              value: root.wifiCaCert
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiCaCert = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Toggle {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.systemCaCerts")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.wifiSystemCaCerts
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: root.wifiSystemCaCerts = !root.wifiSystemCaCerts
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.domainSuffixMatch")
+              placeholder: strings.t("wifi.placeholder.domainSuffixMatch")
+              value: root.wifiDomainSuffixMatch
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiDomainSuffixMatch = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.clientCert")
+              placeholder: strings.t("wifi.placeholder.clientCert")
+              value: root.wifiClientCert
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiClientCert = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.privateKey")
+              placeholder: strings.t("wifi.placeholder.privateKey")
+              value: root.wifiPrivateKey
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiPrivateKey = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.privateKeyPassword")
+              placeholder: strings.t("wifi.placeholder.privateKeyPassword")
+              value: root.wifiPrivateKeyPassword
+              masked: true
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiPrivateKeyPassword = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity !== "none" && !(root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls")
+              label: strings.t("wifi.password")
+              placeholder: root.wifiSecurity === "wpa-eap" ? strings.t("wifi.placeholder.eapPassword") : strings.t("wifi.placeholder.password")
+              value: root.wifiPassword
+              masked: !root.wifiPasswordRevealed
+              hint: root.wifiKeepPassword && root.wifiSecurity !== "none" ? strings.t("wifi.hintKeepPassword") : ""
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiPassword = text
+                if (text !== "") root.wifiKeepPassword = false
+                root.wifiNotice = ""
+              }
+            }
+
+            Toggle {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity !== "none" && !(root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls")
+              label: root.wifiPasswordRevealed ? strings.t("wifi.hidePassword") : strings.t("wifi.showPassword")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.wifiPasswordRevealed
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: root.wifiPasswordRevealed = !root.wifiPasswordRevealed
+            }
+
+            WifiIpv4Fields {
+              Layout.fillWidth: true
+              strings: strings
+              staticMode: root.wifiStatic
+              address: root.wifiAddress
+              gateway: root.wifiGateway
+              dns: root.wifiDns
+              dnsSearch: root.wifiDnsSearch
+              routes: root.wifiRoutes
+              dnsAll: root.wifiDnsAll
+              noDefault: root.wifiNoDefault
+              addressInvalid: !root.wifiParsedAddress.ok
+              subnetHint: root.wifiSubnetHint
+              onStaticToggled: function(value) { root.wifiStatic = value }
+              onAddressEdited: function(text) { root.wifiAddress = text; root.wifiNotice = "" }
+              onGatewayEdited: function(text) { root.wifiGateway = text; root.wifiNotice = "" }
+              onDnsEdited: function(text) { root.wifiDns = text; root.wifiNotice = "" }
+              onDnsSearchEdited: function(text) { root.wifiDnsSearch = text; root.wifiNotice = "" }
+              onRoutesEdited: function(text) { root.wifiRoutes = text; root.wifiNotice = "" }
+              onDnsAllToggled: function(value) { root.wifiDnsAll = value; root.wifiNotice = "" }
+              onNoDefaultToggled: function(value) { root.wifiNoDefault = value; root.wifiNotice = "" }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiLoadedSavedName !== ""
+              textFormat: Text.PlainText
+              text: root.wifiEditingIface !== ""
+                ? root.wifiEditingIface + " · " + root.wifiLoadedSavedName
+                : root.wifiLoadedSavedName
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiEditingProfile === ""
+              label: strings.t("label.profile")
+              placeholder: strings.t("placeholder.profile")
+              value: root.wifiProfileLabel
+              hint: root.wifiProfileHint
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiProfileLabel = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Toggle {
+              Layout.fillWidth: true
+              label: strings.t("toggle.autoconnect")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.wifiAutoconnect
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: {
+                root.wifiAutoconnect = !root.wifiAutoconnect
+                root.wifiNotice = ""
+              }
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: root.wifiBusy ? strings.t("wifi.connecting") : strings.t("wifi.connect")
+              iconText: root.wifiBusy ? "\u{F0772}" : "\u{F05A9}"
+              iconSpinning: root.wifiBusy
+              selected: root.wifiCanConnect
+              bordered: true
+              enabled: root.wifiCanConnect
+              opacity: enabled ? 1 : 0.45
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: root.connectWifi()
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiNotice !== ""
+              textFormat: Text.PlainText
+              text: root.wifiNotice
+              color: root.wifiNoticeError ? Commons.Color.urgent : Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            Button {
+              Layout.fillWidth: true
+              visible: root.wifiLoadedSavedName !== ""
+              text: root.wifiDeletingName === root.wifiLoadedSavedName
+                ? strings.t("action.confirmDelete")
+                : strings.t("action.deleteSaved")
+              iconText: root.wifiDeletingName === root.wifiLoadedSavedName ? "\u{F0026}" : "\u{F01B4}"
+              bordered: true
+              enabled: !root.wifiBusy && !root.wifiCommandBusy
+              foreground: root.wifiDeletingName === root.wifiLoadedSavedName
+                ? Commons.Color.urgent
+                : Commons.Color.popups.text
+              accent: Commons.Color.urgent
+              onClicked: root.deleteLoadedWifi()
+            }
+
+            Item { Layout.fillHeight: true }
+          }
+
+          // Wi-Fi settings: current connection, advanced IPv4, available networks
+          ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: Style.spacing.md
+            visible: !root.wifiFormOpen
+
+            PanelSectionHeader {
+              Layout.fillWidth: true
+              text: strings.t("wifi.currentConnection")
+              foreground: Commons.Color.popups.text
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: currentCard.implicitHeight + Style.spacing.sm * 2
+              radius: Style.cornerRadius
+              color: root.wifiConnected
+                ? Util.alpha(Commons.Color.accent, 0.08)
+                : Util.alpha(Commons.Color.popups.text, 0.03)
+              border.width: 1
+              border.color: root.wifiConnected
+                ? Util.alpha(Commons.Color.accent, 0.28)
+                : Util.alpha(Commons.Color.popups.text, 0.10)
+
+              ColumnLayout {
+                id: currentCard
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.leftMargin: Style.spacing.controlPaddingX
+                anchors.rightMargin: Style.spacing.controlPaddingX
+                anchors.topMargin: Style.spacing.sm
+                anchors.bottomMargin: Style.spacing.sm
+                spacing: Style.spacing.sm
+
+                RowLayout {
+                  id: currentRow
+                  Layout.fillWidth: true
+                  spacing: Style.spacing.sm
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "\u{F05A9}"
+                    color: root.wifiConnected ? Commons.Color.accent : Commons.Color.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    Layout.alignment: Qt.AlignVCenter
+                  }
+
+                  ColumnLayout {
+                    spacing: 0
+                    Layout.fillWidth: true
+
+                    Text {
+                      Layout.fillWidth: true
+                      textFormat: Text.PlainText
+                      text: root.wifiStatusText
+                      color: Commons.Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: true
+                      wrapMode: Text.Wrap
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      visible: root.wifiDetailText !== ""
+                      textFormat: Text.PlainText
+                      text: root.wifiDetailText
+                      color: Commons.Color.muted
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.Wrap
+                    }
+                  }
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.spacing.sm
+                  visible: root.wifiConnected
+
+                  Button {
+                    Layout.fillWidth: true
+                    text: root.wifiAdvOpen ? strings.t("wifi.advancedHide") : strings.t("wifi.advanced")
+                    iconText: "\u{F062E}"
+                    selected: root.wifiAdvOpen
+                    bordered: true
+                    foreground: Commons.Color.popups.text
+                    accent: Commons.Color.accent
+                    onClicked: root.toggleWifiAdvanced()
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    text: root.wifiConfirmDown ? strings.t("action.confirm") : strings.t("action.disconnect")
+                    iconText: "\u{F0319}"
+                    bordered: true
+                    enabled: !root.wifiCommandBusy
+                    foreground: root.wifiConfirmDown ? Commons.Color.urgent : Commons.Color.popups.text
+                    accent: Commons.Color.urgent
+                    onClicked: root.disconnectWifi()
+                  }
+                }
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiNotice !== ""
+              textFormat: Text.PlainText
+              text: root.wifiNotice
+              color: root.wifiNoticeError ? Commons.Color.urgent : Commons.Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiError !== ""
+              textFormat: Text.PlainText
+              text: root.wifiError
+              color: Commons.Color.urgent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Button {
+              Layout.fillWidth: true
+              visible: root.wifiRollback.available === true
+              text: root.wifiRevertBusy ? strings.t("wifi.restoring") : strings.t("wifi.restorePrevious")
+              iconText: root.wifiRevertBusy ? "\u{F0772}" : "\u{F099B}"
+              iconSpinning: root.wifiRevertBusy
+              bordered: true
+              enabled: !root.wifiRevertBusy && !root.wifiBusy && !root.wifiIpBusy && !root.wifiCommandBusy
+              opacity: enabled ? 1 : 0.45
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.urgent
+              onClicked: root.revertWifi()
+            }
+
+            // Advanced IPv4 settings for the active connection
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.spacing.sm
+              visible: root.wifiAdvOpen && root.wifiConnected
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.spacing.sm
+
+                PanelSectionHeader {
+                  Layout.fillWidth: true
+                  text: strings.t("wifi.advancedSection")
+                  foreground: Commons.Color.accent
+                }
+
+                Ipv4Ipv6Button {
+                  visible: root.wifiHasIpv6
+                  ipv6Shown: root.showWifiInfoIpv6
+                  ipv4Tooltip: "Show IPv4 details"
+                  ipv6Tooltip: "Show IPv6 details"
+                  onToggled: root.showWifiInfoIpv6 = !root.showWifiInfoIpv6
+                }
+              }
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: wifiInfoColumn.implicitHeight + Style.spacing.sm * 2
+                radius: Style.cornerRadius
+                color: Util.alpha(Commons.Color.popups.text, 0.03)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.popups.text, 0.10)
+
+                ColumnLayout {
+                  id: wifiInfoColumn
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.bottom: parent.bottom
+                  anchors.leftMargin: Style.spacing.controlPaddingX
+                  anchors.rightMargin: Style.spacing.controlPaddingX
+                  anchors.topMargin: Style.spacing.sm
+                  anchors.bottomMargin: Style.spacing.sm
+                  spacing: Style.spacing.xs
+
+                  Repeater {
+                    model: root.wifiInfoRows
+
+                    delegate: RowLayout {
+                      Layout.fillWidth: true
+                      spacing: Style.spacing.sm
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: modelData.label
+                        color: Commons.Color.muted
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        Layout.preferredWidth: Style.space(96)
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: modelData.value
+                        color: Commons.Color.popups.text
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        wrapMode: Text.Wrap
+                      }
+                    }
+                  }
+                }
+              }
+
+              Text {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: strings.t("wifi.advancedHint").arg(
+                  (root.wifiSelectedDevice && (root.wifiSelectedDevice.connection || root.wifiSelectedDevice.ssid)) || ""
+                )
+                color: Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              WifiIpv4Fields {
+                Layout.fillWidth: true
+                strings: strings
+                staticMode: root.wifiStatic
+                address: root.wifiAddress
+                gateway: root.wifiGateway
+                dns: root.wifiDns
+                dnsSearch: root.wifiDnsSearch
+                routes: root.wifiRoutes
+                dnsAll: root.wifiDnsAll
+                noDefault: root.wifiNoDefault
+                addressInvalid: !root.wifiParsedAddress.ok
+                subnetHint: root.wifiSubnetHint
+                onStaticToggled: function(value) { root.wifiStatic = value }
+                onAddressEdited: function(text) { root.wifiAddress = text; root.wifiIpNotice = "" }
+                onGatewayEdited: function(text) { root.wifiGateway = text; root.wifiIpNotice = "" }
+                onDnsEdited: function(text) { root.wifiDns = text; root.wifiIpNotice = "" }
+                onDnsSearchEdited: function(text) { root.wifiDnsSearch = text; root.wifiIpNotice = "" }
+                onRoutesEdited: function(text) { root.wifiRoutes = text; root.wifiIpNotice = "" }
+                onDnsAllToggled: function(value) { root.wifiDnsAll = value; root.wifiIpNotice = "" }
+                onNoDefaultToggled: function(value) { root.wifiNoDefault = value; root.wifiIpNotice = "" }
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: root.wifiIpBusy ? strings.t("wifi.applyingIp") : strings.t("wifi.applyIp")
+                iconText: root.wifiIpBusy ? "\u{F0772}" : "\u{F012C}"
+                iconSpinning: root.wifiIpBusy
+                selected: root.wifiConnected
+                bordered: true
+                enabled: root.wifiConnected && !root.wifiIpBusy
+                opacity: enabled ? 1 : 0.45
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: root.applyWifiIp()
+              }
+
+              Text {
+                Layout.fillWidth: true
+                visible: root.wifiIpNotice !== ""
+                textFormat: Text.PlainText
+                text: root.wifiIpNotice
+                color: root.wifiIpNoticeError ? Commons.Color.urgent : Commons.Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.Wrap
+              }
+            }
+
+            // Available / Saved switcher
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.spacing.sm
+
+              PanelSectionHeader {
+                Layout.fillWidth: true
+                text: root.wifiShowSaved ? strings.t("wifi.savedProfiles") : strings.t("wifi.availableNetworks")
+                foreground: Commons.Color.popups.text
+              }
+
+              Button {
+                visible: !root.wifiShowSaved
+                Layout.alignment: Qt.AlignVCenter
+                text: strings.t("wifi.addHidden")
+                bordered: true
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                horizontalPadding: Style.spacing.sm
+                verticalPadding: Style.spacing.xxs
+                onClicked: root.openHiddenWifiForm()
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.spacing.xs
+
+              Button {
+                Layout.fillWidth: true
+                text: strings.t("wifi.availableTab")
+                selected: !root.wifiShowSaved
+                bordered: true
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: root.wifiShowSaved = false
+              }
+
+              Button {
+                Layout.fillWidth: true
+                text: strings.t("wifi.savedTab").arg(root.wifiProfiles.length)
+                selected: root.wifiShowSaved
+                bordered: true
+                foreground: Commons.Color.popups.text
+                accent: Commons.Color.accent
+                onClicked: root.wifiShowSaved = true
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.spacing.sm
+              visible: !root.wifiShowSaved && root.wifiDevices.length > 1
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("wifi.device")
+                color: Qt.darker(Commons.Color.popups.text, 1.45)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Dropdown {
+                Layout.fillWidth: true
+                showLabel: false
+                value: root.wifiIface
+                options: root.wifiDeviceOptions
+                foreground: Commons.Color.popups.text
+                onChanged: function(value) {
+                  root.wifiIface = value
+                  root.wifiFormOpen = false
+                  root.wifiAdvOpen = false
+                  root.wifiNotice = ""
+                  root.wifiIpNotice = ""
+                }
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: !root.wifiShowSaved && root.wifiScanning && root.wifiAvailableNetworks.length === 0
+              textFormat: Text.PlainText
+              text: strings.t("wifi.scanning")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: !root.wifiShowSaved && root.wifiSelectedDevice !== null && !root.wifiScanning && root.wifiAvailableNetworks.length === 0
+              textFormat: Text.PlainText
+              text: root.wifiConnected ? strings.t("wifi.noOtherNetworks") : strings.t("wifi.noNetworks")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            Item {
+              id: wifiListWrap
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              Layout.minimumHeight: Style.space(126)
+              implicitHeight: Math.min(
+                Math.max(root.wifiAvailableNetworks.length, 1) * (Style.space(40) + Style.spacing.xs),
+                Style.space(252)
+              )
+              visible: !root.wifiShowSaved && root.wifiAvailableNetworks.length > 0
+              clip: true
+
+              ListView {
+                id: wifiList
+                anchors.fill: parent
+                clip: true
+                spacing: Style.spacing.xs
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+                model: root.wifiAvailableNetworks
+
+                delegate: Rectangle {
+                  id: wifiRow
+                  width: wifiList.width
+                  implicitHeight: Style.space(40)
+                  radius: Style.cornerRadius
+
+                  readonly property bool selected: modelData.hidden
+                    ? (root.wifiHidden && root.wifiSsid.trim() === "")
+                    : (!root.wifiHidden && modelData.ssid !== "" && root.wifiSsid === modelData.ssid)
+
+                  color: selected
+                    ? Util.alpha(Commons.Color.accent, 0.10)
+                    : (wifiHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
+                  border.width: 1
+                  border.color: selected ? Util.alpha(Commons.Color.accent, 0.30) : "transparent"
+
+                  Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+                  Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+
+                  RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: Style.spacing.controlPaddingX
+                    anchors.rightMargin: Style.spacing.controlPaddingX
+                    spacing: Style.spacing.sm
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: Model.wifiSignalGlyph(modelData.signal)
+                      color: modelData.inUse ? Commons.Color.accent : Commons.Color.muted
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.bodySmall
+                      Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    ColumnLayout {
+                      spacing: 0
+                      Layout.fillWidth: true
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: modelData.hidden ? strings.t("wifi.hiddenNetwork") : modelData.ssid
+                        color: Commons.Color.popups.text
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                      }
+
+                      Text {
+                        textFormat: Text.PlainText
+                        text: modelData.hidden
+                          ? strings.t("wifi.hiddenHint").arg(modelData.bssid || "")
+                          : (modelData.security !== "" ? modelData.security : strings.t("wifi.open")) + " · " + modelData.signal + "%"
+                        color: Commons.Color.muted
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                      }
+                    }
+
+                    Text {
+                      visible: modelData.inUse
+                      textFormat: Text.PlainText
+                      text: strings.t("label.active")
+                      color: Commons.Color.accent
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Button {
+                      visible: modelData.ssid !== "" && !!root.wifiProfileBySsid[modelData.ssid]
+                      Layout.alignment: Qt.AlignVCenter
+                      text: strings.t("action.switch")
+                      bordered: true
+                      foreground: Commons.Color.popups.text
+                      accent: Commons.Color.accent
+                      horizontalPadding: Style.spacing.sm
+                      verticalPadding: Style.spacing.xxs
+                      onClicked: {
+                        var saved = root.wifiProfileBySsid[modelData.ssid]
+                        if (!saved) return
+                        if (saved.managed === false) root.connectSavedWifi(saved)
+                        else root.switchWifiProfile(saved.name)
+                      }
+                    }
+                  }
+
+                  HoverHandler { id: wifiHover }
+
+                  TapHandler {
+                    onTapped: root.pickWifiNetwork(modelData)
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: wifiList.contentHeight > wifiList.height
+                width: Style.space(3)
+                radius: width / 2
+                color: Util.alpha(Commons.Color.popups.text, 0.18)
+                x: wifiList.width - width
+                y: wifiList.visibleArea.yPosition * wifiList.height
+                height: Math.max(Style.space(20), wifiList.visibleArea.heightRatio * wifiList.height)
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: !root.wifiShowSaved
+              textFormat: Text.PlainText
+              text: strings.t("wifi.hintPick")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiShowSaved && root.wifiProfiles.length === 0
+              textFormat: Text.PlainText
+              text: strings.t("wifi.noSavedProfiles")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            Item {
+              id: wifiSavedWrap
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              Layout.minimumHeight: Style.space(126)
+              implicitHeight: Math.min(
+                Math.max(root.wifiProfiles.length, 1) * (Style.space(40) + Style.spacing.xs),
+                Style.space(252)
+              )
+              visible: root.wifiShowSaved && root.wifiProfiles.length > 0
+              clip: true
+
+              ListView {
+                id: wifiSavedList
+                anchors.fill: parent
+                clip: true
+                spacing: Style.spacing.xs
+                boundsBehavior: Flickable.StopAtBounds
+                interactive: contentHeight > height
+                model: root.wifiProfiles
+
+                delegate: Rectangle {
+                  id: wifiProfileRow
+                  width: wifiSavedList.width
+                  implicitHeight: Style.space(40)
+                  radius: Style.cornerRadius
+
+                  readonly property bool isActive: modelData.active === true
+                  readonly property bool isManaged: modelData.managed !== false
+
+                  color: isActive
+                    ? Util.alpha(Commons.Color.accent, 0.08)
+                    : (wifiProfileHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
+                  border.width: 1
+                  border.color: isActive ? Util.alpha(Commons.Color.accent, 0.28) : "transparent"
+
+                  Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+                  Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+
+                  RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: Style.spacing.controlPaddingX
+                    anchors.rightMargin: Style.spacing.controlPaddingX
+                    spacing: Style.spacing.sm
+
+                    Rectangle {
+                      width: Style.space(6)
+                      height: width
+                      radius: width / 2
+                      color: wifiProfileRow.isActive ? Commons.Color.accent : Commons.Color.muted
+                      Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    ColumnLayout {
+                      spacing: 0
+                      Layout.fillWidth: true
+
+                      TapHandler {
+                        onTapped: root.openWifiSettings(modelData)
+                      }
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: modelData.ssid || root.shortName(modelData.name)
+                        color: Commons.Color.popups.text
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: root.wifiProfileSummary(modelData)
+                        color: Commons.Color.muted
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        elide: Text.ElideRight
+                      }
+                    }
+
+                    Text {
+                      visible: wifiProfileRow.isActive
+                      textFormat: Text.PlainText
+                      text: strings.t("label.active")
+                      color: Commons.Color.accent
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                      Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Button {
+                      Layout.alignment: Qt.AlignVCenter
+                      text: ""
+                      iconText: root.wifiSettingsLoading === modelData.name ? "\u{F0772}" : "\u{F0493}"
+                      iconSpinning: root.wifiSettingsLoading === modelData.name
+                      tooltipText: strings.t("action.settings")
+                      enabled: root.wifiSettingsLoading === "" && !root.wifiBusy && !root.wifiCommandBusy
+                      horizontalPadding: Style.spacing.sm
+                      verticalPadding: Style.spacing.xxs
+                      bordered: true
+                      foreground: Commons.Color.popups.text
+                      accent: Commons.Color.accent
+                      onClicked: root.openWifiSettings(modelData)
+                    }
+                  }
+
+                  HoverHandler { id: wifiProfileHover }
+                }
+              }
+
+              Rectangle {
+                visible: wifiSavedList.contentHeight > wifiSavedList.height
+                width: Style.space(3)
+                radius: width / 2
+                color: Util.alpha(Commons.Color.popups.text, 0.18)
+                x: wifiSavedList.width - width
+                y: wifiSavedList.visibleArea.yPosition * wifiSavedList.height
+                height: Math.max(Style.space(20), wifiSavedList.visibleArea.heightRatio * wifiSavedList.height)
+              }
+            }
+
+            Item {
+              Layout.fillHeight: true
+              visible: (root.wifiShowSaved && root.wifiProfiles.length === 0) || (!root.wifiShowSaved && root.wifiAvailableNetworks.length === 0)
+            }
           }
         }
       }

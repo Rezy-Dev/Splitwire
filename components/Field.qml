@@ -22,6 +22,7 @@ Item {
   property string hint: ""
   property bool invalid: false
   property bool enabled: true
+  property bool masked: false
   property int labelWidth: Style.space(84)
   property color foreground: Commons.Color.popups.text
   property color accent: Commons.Color.accent
@@ -69,6 +70,7 @@ Item {
       Layout.preferredHeight: Style.spacing.controlHeight
       enabled: root.enabled
       placeholderText: root.placeholder
+      password: root.masked
       foreground: root.foreground
       accent: root.accent
       font.pixelSize: Style.font.body

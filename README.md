@@ -6,7 +6,10 @@ over as the default route, or it runs isolated with no gateway at all. Static
 and DHCP addressing, DNS, automatic subnet detection, live validation and a
 one-click rollback are stored as NetworkManager profiles, so the setup survives
 a replug and a reboot. Saved profiles switch with one click and can be deleted
-without leaving the panel.
+without leaving the panel. A dedicated Wi-Fi page handles hidden SSIDs,
+WPA/WPA2/WPA3 Personal and WPA2/WPA3 Enterprise networks, saved Wi-Fi profiles
+and live IPv4/IPv6 link details. Android USB tethering (RNDIS) is detected as
+an Ethernet interface and shown as USB tether / metered.
 
 # Installation
 
@@ -27,6 +30,14 @@ To update later, from the same checkout:
 ```
 
 # Guide
+
+## Main panel layout
+
+Top to bottom, the Ethernet page shows: header, **WI-FI** launcher card,
+fallback banner, saved profiles, **MODE** cards, **ETHERNET** interface selector
+(with IPv4/IPv6 address toggle), then the Ethernet Address/Gateway/Priority/
+Internal/DNS/Profile form, Apply/Restore actions, and the **ACTIVE ROUTING**
+footer. The footer DNS row shows IPv4 by default with an IPv6 toggle.
 
 ## The four modes
 
@@ -185,6 +196,82 @@ To do it from the CLI:
 If you want Cloudflare back afterwards, `omarchy dns Cloudflare` — and expect
 the same warning until you hand DNS back again.
 
+## Wi-Fi
+
+The main panel has a compact **WI-FI** entry showing the active network and
+its address. Click it and the same panel flips to a dedicated Wi-Fi page with
+the same width, card size and scroll behaviour; the back button returns.
+
+The Wi-Fi page has these parts:
+
+- **Current connection** — active SSID, IPv4 address, gateway, DNS and
+  DHCP/static mode, plus **Advanced settings** for the full live link details
+  (SSID, BSSID, channel, band/frequency, signal, security, rate,
+  interface/MAC, profile, IP, gateway, DNS, addressing) with an IPv4/IPv6
+  toggle, an IPv4 editor, and a guarded **Disconnect**.
+- **Available networks** — every other scanned network, including hidden
+  access points (shown as **Hidden network** with their BSSID), sorted by
+  signal with the connected network kept out of the list because it already
+  has the current-connection card. Clicking any network opens the connect form.
+- **Add hidden network** — opens the same form with the SSID blank and
+  **Hidden network** enabled, so an unbroadcast SSID can be joined directly.
+- **Saved Wi-Fi profiles** — every saved Wi-Fi profile for the selected
+  adapter (Splitwire-managed `splitwire/*` and existing NetworkManager
+  profiles), with one-click **Switch**, click-to-edit, and confirm-to-**Delete**
+  (including active profiles).
+- **More Splitwire Wi-Fi controls** — Internal routes, DNS domain/all-lookups,
+  do-not-claim-default toggle, profile label/autoconnect, keep saved password
+  when editing, and **Restore previous Wi-Fi action** for apply/IPv4/disconnect.
+- **Active routing footer** — default path, active routes and DNS stay in sync
+  with the live snapshot; the DNS row shows IPv4 by default with an IPv6 toggle.
+
+The connect form accepts SSID, hidden mode, security and a passphrase:
+
+| Security | Use it for |
+|---|---|
+| **WPA/WPA2/WPA3 Personal** | WPA-PSK, WPA2-PSK and transition networks |
+| **WPA3 Personal (SAE)** | WPA3-only networks (`sae`) |
+| **WPA2/WPA3 Enterprise (802.1X)** | PEAP, TTLS or EAP-TLS with identity, CA/domain verification and optional client certificate |
+| **Open (no password)** | Captive portals and open networks |
+
+WEP and OWE (Enhanced Open) are not exposed in the Splitwire form yet; manage
+those legacy/opportunistic networks with NetworkManager or Omarchy tools for now.
+
+Enterprise connections also work for hidden SSIDs. The form supports:
+
+- **PEAP** and **TTLS** with identity, optional anonymous identity, phase 2 auth and 802.1X password.
+- **EAP-TLS** with client certificate, private key and optional key password.
+- CA certificate path, system CA store toggle, and optional domain suffix match.
+
+Passwords and private-key passwords are passed over stdin to the helper and
+`nmcli connection edit`, so they never appear in a process command line or
+state log. Enterprise profiles with a missing CA trust anchor are rejected
+unless the system CA store is enabled or a CA certificate is supplied.
+
+IPv4 is **Automatic (DHCP)** by default. Choose **Static IP** to set an
+address (with optional `/prefix`; inferred from the gateway otherwise), an
+optional gateway, and DNS servers. The same `/30`, `/31`, `/32` and reserved
+address rules as the ethernet form apply.
+
+Connecting creates or updates a NetworkManager profile named
+`splitwire/<label>` (the SSID unless you give another label), keeps it
+autoconnect-priority 50, and activates it. Passwords and private-key passwords
+are passed via stdin to the helper and through `nmcli connection edit` stdin,
+so they never appear in a process command line or state log.
+
+```bash
+./bin/splitwire wifi-scan
+printf 'secret\n' | ./bin/splitwire wifi-apply --ssid hidden-lab --password-stdin \
+  --hidden --mode static --address 10.50.0.20/24 --gateway 10.50.0.1 \
+  --dns 10.50.0.53 --name hidden-lab
+printf 'corp-secret\n' | ./bin/splitwire wifi-apply --ssid hidden-corp --hidden \
+  --security wpa-eap --eap peap --identity alice --password-stdin \
+  --ca-cert /etc/ssl/certs/corp-ca.pem --domain-suffix-match corp.example.com \
+  --name hidden-corp
+./bin/splitwire wifi-ip --mode static --address 192.168.1.50/24 \
+  --gateway 192.168.1.254 --dns 1.1.1.1
+```
+
 ## Priority scenarios
 
 **Wi-Fi internet, cable internal, targets on the cable's subnet**
@@ -323,6 +410,8 @@ CLI equivalents:
   --address 10.10.10.5/24 --gateway 10.10.10.1 --name lab-uplink
 ./bin/splitwire activate --name splitwire/lab
 ./bin/splitwire dns-handoff
+./bin/splitwire wifi-scan
+printf 'secret\n' | ./bin/splitwire wifi-apply --ssid hidden-lab --password-stdin --hidden
 ./bin/splitwire delete splitwire/lab
 ./bin/splitwire revert
 ./bin/splitwire doctor

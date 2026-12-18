@@ -243,3 +243,23 @@ function describeState(device) {
 function pluralRoutes(count) {
   return count === 1 ? "1 route" : count + " routes"
 }
+
+function wifiSignalGlyph(signal) {
+  var value = Number(signal || 0)
+  var glyphs = ["\u{F092F}", "\u{F091F}", "\u{F0922}", "\u{F0925}", "\u{F0928}"]
+  if (value >= 60) return glyphs[4]
+  if (value >= 50) return glyphs[3]
+  if (value >= 40) return glyphs[2]
+  if (value >= 15) return glyphs[1]
+  return glyphs[0]
+}
+
+// Map nmcli's advertised security string to the key-mgmt Splitwire writes.
+function wifiSecurityKey(text) {
+  var value = String(text || "").toUpperCase()
+  if (value === "" || value === "--") return "none"
+  if (value.indexOf("802.1X") >= 0 || value.indexOf("WPA-EAP") >= 0 || value.indexOf("ENTERPRISE") >= 0) return "wpa-eap"
+  if (value.indexOf("WPA3") >= 0 && value.indexOf("WPA2") < 0) return "sae"
+  if (value.indexOf("SAE") >= 0 && value.indexOf("WPA2") < 0) return "sae"
+  return "wpa-psk"
+}
