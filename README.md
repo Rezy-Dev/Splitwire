@@ -221,7 +221,19 @@ The connect form accepts SSID, hidden mode, security and a passphrase:
 |---|---|
 | **WPA/WPA2/WPA3 Personal** | WPA-PSK, WPA2-PSK and transition networks |
 | **WPA3 Personal (SAE)** | WPA3-only networks (`sae`) |
+| **WPA2/WPA3 Enterprise (802.1X)** | PEAP, TTLS or EAP-TLS with identity, CA/domain verification and optional client certificate |
 | **Open (no password)** | Captive portals and open networks |
+
+Enterprise connections also work for hidden SSIDs. The form supports:
+
+- **PEAP** and **TTLS** with identity, optional anonymous identity, phase 2 auth and 802.1X password.
+- **EAP-TLS** with client certificate, private key and optional key password.
+- CA certificate path, system CA store toggle, and optional domain suffix match.
+
+Passwords and private-key passwords are passed over stdin to the helper and
+`nmcli connection edit`, so they never appear in a process command line or
+state log. Enterprise profiles with a missing CA trust anchor are rejected
+unless the system CA store is enabled or a CA certificate is supplied.
 
 IPv4 is **Automatic (DHCP)** by default. Choose **Static IP** to set an
 address (with optional `/prefix`; inferred from the gateway otherwise), an
@@ -239,6 +251,10 @@ a process command line.
 printf 'secret\n' | ./bin/splitwire wifi-apply --ssid hidden-lab --password-stdin \
   --hidden --mode static --address 10.50.0.20/24 --gateway 10.50.0.1 \
   --dns 10.50.0.53 --name hidden-lab
+printf 'corp-secret\n' | ./bin/splitwire wifi-apply --ssid hidden-corp --hidden \
+  --security wpa-eap --eap peap --identity alice --password-stdin \
+  --ca-cert /etc/ssl/certs/corp-ca.pem --domain-suffix-match corp.example.com \
+  --name hidden-corp
 ./bin/splitwire wifi-ip --mode static --address 192.168.1.50/24 \
   --gateway 192.168.1.254 --dns 1.1.1.1
 ```

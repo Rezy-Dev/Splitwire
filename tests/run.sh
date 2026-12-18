@@ -465,6 +465,42 @@ assert_json "wifi revert removes a newly created profile" "d['ok'] and d['revert
 assert_log "wifi revert deletes the created profile" "any(call[:3] == ['connection', 'delete', 'splitwire/hidden-lab'] for call in lines)"
 assert_log "wifi revert reactivates previous wifi" "any(call[:3] == ['connection', 'up', 'ew_wl_5'] for call in lines)"
 
+: > "$TMP/ca.pem"
+: > "$TMP/client.pem"
+: > "$TMP/key.pem"
+
+OUT="$(printf 'corp-pass-1\n' | "$BIN" wifi-apply --dry-run --ssid hidden-corp --security wpa-eap --hidden \
+  --eap peap --identity alice --password-stdin --ca-cert "$TMP/ca.pem" --domain-suffix-match corp.example.com)"
+assert_json "hidden enterprise PEAP validates" "d['ok'] and d['derived']['security'] == 'wpa-eap' and d['derived']['eap'] == 'peap' and d['derived']['identity'] == 'alice' and d['derived']['systemCaCerts'] is True and d['derived']['phase2Auth'] == 'mschapv2'"
+
+OUT="$(printf 'corp-pass-1\n' | "$BIN" wifi-apply --dry-run --ssid hidden-corp --security wpa-eap --hidden \
+  --eap peap --identity alice --password-stdin --no-system-ca-certs || true)"
+assert_json "enterprise requires a CA trust anchor" "not d['ok'] and 'CA certificate' in d['errors'][0]"
+
+reset_log
+OUT="$(printf 'corp-pass-1\n' | "$BIN" wifi-apply --ssid hidden-corp --security wpa-eap --hidden \
+  --eap peap --identity alice --password-stdin --ca-cert "$TMP/ca.pem" \
+  --domain-suffix-match corp.example.com --name hidden-eap)"
+assert_json "hidden enterprise PEAP apply succeeds" "d['ok'] and d['applied'] is True and d['profile'] == 'splitwire/hidden-eap'"
+assert_log "enterprise apply writes 802.1X fields" "any(call[:3] == ['connection', 'modify', 'splitwire/hidden-eap'] and '802-11-wireless-security.key-mgmt' in call and call[call.index('802-11-wireless-security.key-mgmt') + 1] == 'wpa-eap' and '802-1x.eap' in call and call[call.index('802-1x.eap') + 1] == 'peap' and '802-1x.identity' in call and call[call.index('802-1x.identity') + 1] == 'alice' for call in lines)"
+assert_log "enterprise apply keeps password out of argv" "not any('corp-pass-1' in arg for call in lines for arg in call)"
+assert_log "enterprise apply writes password through connection edit" "any(call[:2] == ['connection', 'edit'] for call in lines)"
+SECRET_LEAKS="$(grep -RIl 'corp-pass-1' "$SPLITWIRE_STATE_DIR" 2>/dev/null || true)"
+[ -z "$SECRET_LEAKS" ] && pass "enterprise password is not written to state files" || fail "enterprise password is not written to state files" "$SECRET_LEAKS"
+
+reset_log
+OUT="$("$BIN" wifi-revert)"
+assert_json "enterprise revert removes a newly created profile" "d['ok'] and d['reverted'] is True and any(s['title'] == 'Remove splitwire/hidden-eap' for s in d['steps'])"
+
+OUT="$(printf 'key-pass\n' | "$BIN" wifi-apply --dry-run --ssid hidden-tls --security wpa-eap --hidden \
+  --eap tls --identity alice --client-cert "$TMP/client.pem" --private-key "$TMP/key.pem" \
+  --private-key-password-stdin)"
+assert_json "hidden enterprise TLS validates" "d['ok'] and d['derived']['eap'] == 'tls' and d['derived']['clientCert'].endswith('client.pem') and d['derived']['phase2Auth'] == ''"
+
+OUT="$("$BIN" wifi-apply --dry-run --ssid hidden-tls --security wpa-eap --hidden \
+  --eap tls --identity alice --client-cert "$TMP/missing.pem" --private-key "$TMP/key.pem" || true)"
+assert_json "enterprise TLS rejects missing client cert" "not d['ok'] and 'client certificate' in d['errors'][0].lower()"
+
 reset_log
 export FAKE_UP_ERROR="Error: Connection activation failed: Secrets were required, but not provided"
 OUT="$(printf 'correcthorse\n' | "$BIN" wifi-apply --ssid badpass --security wpa-psk --password-stdin --mode dhcp --name badpass || true)"

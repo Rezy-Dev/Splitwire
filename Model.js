@@ -258,6 +258,7 @@ function wifiSignalGlyph(signal) {
 function wifiSecurityKey(text) {
   var value = String(text || "").toUpperCase()
   if (value === "" || value === "--") return "none"
+  if (value.indexOf("802.1X") >= 0 || value.indexOf("WPA-EAP") >= 0 || value.indexOf("ENTERPRISE") >= 0) return "wpa-eap"
   if (value.indexOf("WPA3") >= 0 && value.indexOf("WPA2") < 0) return "sae"
   if (value.indexOf("SAE") >= 0 && value.indexOf("WPA2") < 0) return "sae"
   return "wpa-psk"

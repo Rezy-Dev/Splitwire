@@ -33,7 +33,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PROFILE_PREFIX = "splitwire/"
 MODES = ("internet", "split", "isolated", "dhcp")
 
@@ -682,7 +682,12 @@ def profiles() -> list[dict]:
 
 # ---------------------------------------------------------------------- wifi
 
-WIFI_SECURITY = ("wpa-psk", "sae", "none")
+WIFI_SECURITY = ("wpa-psk", "sae", "wpa-eap", "none")
+EAP_METHODS = ("peap", "ttls", "tls")
+PHASE2_AUTHS = {
+    "peap": ("mschapv2", "gtc", "md5", "tls"),
+    "ttls": ("mschapv2", "pap", "chap", "mschap"),
+}
 
 
 def wifi_device_list() -> list[dict]:
@@ -724,6 +729,15 @@ WIFI_RESTORE_FIELDS = [
     "802-11-wireless.ssid",
     "802-11-wireless.hidden",
     "802-11-wireless-security.key-mgmt",
+    "802-1x.eap",
+    "802-1x.identity",
+    "802-1x.anonymous-identity",
+    "802-1x.phase2-auth",
+    "802-1x.ca-cert",
+    "802-1x.domain-suffix-match",
+    "802-1x.system-ca-certs",
+    "802-1x.client-cert",
+    "802-1x.private-key",
     "ipv4.method",
     "ipv4.addresses",
     "ipv4.gateway",
@@ -803,6 +817,10 @@ def restore_wifi_profile_settings(name: str, previous: dict) -> tuple[bool, str]
     for key in WIFI_RESTORE_FIELDS:
         if key == "ipv4.never-default":
             continue
+        if key.startswith("802-1x."):
+            if key in previous and previous[key]:
+                settings.append((key, previous[key][0]))
+            continue
         if key in ("connection.interface-name", "802-11-wireless.ssid", "802-11-wireless-security.key-mgmt"):
             if key in previous:
                 settings.append((key, previous[key][0]))
@@ -814,6 +832,8 @@ def restore_wifi_profile_settings(name: str, previous: dict) -> tuple[bool, str]
         return False, err or "Could not restore the Wi-Fi profile."
     if not previous.get("802-11-wireless-security.key-mgmt"):
         nm("connection", "modify", name, "remove", "802-11-wireless-security", timeout=20)
+    if not previous.get("802-1x.eap"):
+        nm("connection", "modify", name, "remove", "802-1x", timeout=20)
     code, _, err = nm("connection", "modify", name, "ipv4.routes", "", timeout=20)
     if code != 0:
         return False, err or "Could not clear restored routes."
@@ -838,12 +858,19 @@ def cmd_wifi_profile(args) -> int:
             "connection.type",
             "802-11-wireless-security.psk",
             "802-11-wireless-security.wep-key0",
+            "802-1x.password",
+            "802-1x.private-key-password",
             "802-1x.identity",
         ],
         show_secrets=True,
     )
-    password = first(props.get("802-11-wireless-security.psk")) or first(props.get("802-11-wireless-security.wep-key0"))
+    password = (
+        first(props.get("802-11-wireless-security.psk"))
+        or first(props.get("802-11-wireless-security.wep-key0"))
+        or first(props.get("802-1x.password"))
+    )
     entry["password"] = password
+    entry["privateKeyPassword"] = first(props.get("802-1x.private-key-password"))
     if "802-1x.identity" in props:
         entry["identity"] = first(props.get("802-1x.identity"))
     out({"ok": True, "profile": entry})
@@ -983,6 +1010,15 @@ def wifi_profiles() -> list[dict]:
                 "802-11-wireless.ssid",
                 "802-11-wireless.hidden",
                 "802-11-wireless-security.key-mgmt",
+                "802-1x.eap",
+                "802-1x.identity",
+                "802-1x.anonymous-identity",
+                "802-1x.phase2-auth",
+                "802-1x.ca-cert",
+                "802-1x.domain-suffix-match",
+                "802-1x.system-ca-certs",
+                "802-1x.client-cert",
+                "802-1x.private-key",
                 "ipv4.method",
                 "ipv4.addresses",
                 "ipv4.gateway",
@@ -1012,6 +1048,15 @@ def wifi_profiles() -> list[dict]:
                 "iface": first(props.get("connection.interface-name")),
                 "hidden": first(props.get("802-11-wireless.hidden"), "no") == "yes",
                 "security": first(props.get("802-11-wireless-security.key-mgmt"), "none") or "none",
+                "eap": first(props.get("802-1x.eap"), "peap") if first(props.get("802-11-wireless-security.key-mgmt")) == "wpa-eap" else "",
+                "identity": first(props.get("802-1x.identity")),
+                "anonymousIdentity": first(props.get("802-1x.anonymous-identity")),
+                "phase2Auth": first(props.get("802-1x.phase2-auth"), "mschapv2") if first(props.get("802-1x.eap")) in ("peap", "ttls") else "",
+                "caCert": first(props.get("802-1x.ca-cert")),
+                "domainSuffixMatch": first(props.get("802-1x.domain-suffix-match")),
+                "systemCaCerts": first(props.get("802-1x.system-ca-certs"), "yes") != "no",
+                "clientCert": first(props.get("802-1x.client-cert")),
+                "privateKey": first(props.get("802-1x.private-key")),
                 "autoconnect": first(props.get("connection.autoconnect"), "yes") == "yes",
                 "active": device not in ("", "--"),
                 "device": "" if device in ("", "--") else device,
@@ -1344,6 +1389,21 @@ def validate_wifi_extras(spec: dict, gateway_str: str, network_str: str) -> dict
     }
 
 
+def validate_wifi_cert_path(value, label: str, errors: list[str], required: bool = False) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        if required:
+            errors.append(f"A {label.lower()} path is required for EAP-TLS.")
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        errors.append(f"The {label.lower()} path cannot contain control characters.")
+        return ""
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        errors.append(f"{label} file not found: {raw}")
+    return str(path)
+
+
 def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
@@ -1396,13 +1456,23 @@ def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
         errors.append(f"Unknown Wi-Fi security '{security}'. Use one of: {', '.join(WIFI_SECURITY)}.")
         security = "wpa-psk"
     password = str(spec.get("password") or "")
+    private_key_password = str(spec.get("private_key_password") or "")
     hidden = bool(spec.get("hidden", False))
     keep_password = bool(spec.get("keep_password", False))
+    eap = "peap"
+    identity = ""
+    anonymous_identity = ""
+    phase2_auth = ""
+    ca_cert = ""
+    domain_suffix_match = ""
+    system_ca_certs = bool(spec.get("system_ca_certs", True))
+    client_cert = ""
+    private_key = ""
     if security == "none":
         if password:
             notes.append("Open Wi-Fi networks use no password; it was ignored.")
         password = ""
-    else:
+    elif security in ("wpa-psk", "sae"):
         if not password:
             if not (keep_password and existing):
                 errors.append("A Wi-Fi password is required for this security type.")
@@ -1412,6 +1482,52 @@ def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
             errors.append("The Wi-Fi password cannot start or end with whitespace.")
         elif not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9A-Fa-f]{64}", password)):
             errors.append("The Wi-Fi password must be 8–63 characters (or 64 hex digits).")
+    else:
+        eap = (spec.get("eap") or "peap").strip().lower()
+        if eap not in EAP_METHODS:
+            errors.append(f"Unknown EAP method '{eap}'. Use one of: {', '.join(EAP_METHODS)}.")
+            eap = "peap"
+        identity = str(spec.get("identity") or "").strip()
+        anonymous_identity = str(spec.get("anonymous_identity") or "").strip()
+        phase2_auth = str(spec.get("phase2_auth") or "mschapv2").strip().lower()
+        if eap in PHASE2_AUTHS:
+            if phase2_auth not in PHASE2_AUTHS[eap]:
+                errors.append(
+                    f"Phase 2 auth '{phase2_auth}' is not valid for {eap.upper()}; "
+                    f"use {', '.join(PHASE2_AUTHS[eap])}."
+                )
+                phase2_auth = "mschapv2"
+        else:
+            phase2_auth = ""
+        for label, value in (("Identity", identity), ("Anonymous identity", anonymous_identity)):
+            if any(ord(char) < 32 or ord(char) == 127 for char in value):
+                errors.append(f"The {label.lower()} cannot contain control characters.")
+        if eap != "tls" and identity == "":
+            errors.append("An identity is required for WPA-Enterprise PEAP/TTLS.")
+        domain_suffix_match = str(spec.get("domain_suffix_match") or "").strip()
+        if domain_suffix_match and (
+            any(ord(char) < 32 or ord(char) == 127 for char in domain_suffix_match)
+            or not re.fullmatch(r"[A-Za-z0-9;.-]+", domain_suffix_match)
+        ):
+            errors.append("Domain suffix match must be a DNS suffix such as corp.example.com.")
+        ca_cert = validate_wifi_cert_path(spec.get("ca_cert"), "CA certificate", errors)
+        if not ca_cert and not system_ca_certs:
+            errors.append("Enable system CA certificates or provide a CA certificate to verify the server.")
+        if eap in ("peap", "ttls"):
+            if not password:
+                if not (keep_password and existing):
+                    errors.append("An 802.1X password is required for this EAP method.")
+            elif any(ord(char) < 32 or ord(char) == 127 for char in password):
+                errors.append("The 802.1X password cannot contain control characters.")
+            private_key_password = ""
+        else:
+            if password:
+                notes.append("EAP-TLS uses client certificates; the 802.1X password was ignored.")
+            password = ""
+            client_cert = validate_wifi_cert_path(spec.get("client_cert"), "Client certificate", errors, required=True)
+            private_key = validate_wifi_cert_path(spec.get("private_key"), "Private key", errors, required=True)
+            if private_key_password and any(ord(char) < 32 or ord(char) == 127 for char in private_key_password):
+                errors.append("The private key password cannot contain control characters.")
 
     mode = (spec.get("mode") or "dhcp").strip().lower()
     if mode not in ("dhcp", "static"):
@@ -1433,6 +1549,15 @@ def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
         "security": security,
         "hidden": hidden,
         "profile": profile_name,
+        "eap": eap if security == "wpa-eap" else "",
+        "identity": identity if security == "wpa-eap" else "",
+        "anonymousIdentity": anonymous_identity if security == "wpa-eap" else "",
+        "phase2Auth": phase2_auth if security == "wpa-eap" else "",
+        "caCert": ca_cert if security == "wpa-eap" else "",
+        "domainSuffixMatch": domain_suffix_match if security == "wpa-eap" else "",
+        "systemCaCerts": system_ca_certs if security == "wpa-eap" else True,
+        "clientCert": client_cert if security == "wpa-eap" else "",
+        "privateKey": private_key if security == "wpa-eap" else "",
         "method": addressing["method"],
         "mode": mode,
         "ip": addressing["ip"],
@@ -1505,6 +1630,7 @@ def apply_wifi(spec: dict) -> dict:
     ssid = derived["ssid"]
     security = derived["security"]
     password = str(spec.get("password") or "")
+    private_key_password = str(spec.get("private_key_password") or "")
     uuid = derived.get("uuid") or ""
     created = not derived["existing"]
     previous_profile = capture_wifi_profile(profile_name) if not created else None
@@ -1533,7 +1659,22 @@ def apply_wifi(spec: dict) -> dict:
         ("802-11-wireless.ssid", ssid),
         ("802-11-wireless.hidden", "yes" if derived["hidden"] else "no"),
     ]
-    if security != "none":
+    if security == "wpa-eap":
+        settings.extend(
+            [
+                ("802-11-wireless-security.key-mgmt", "wpa-eap"),
+                ("802-1x.eap", derived.get("eap", "peap")),
+                ("802-1x.identity", derived.get("identity", "")),
+                ("802-1x.anonymous-identity", derived.get("anonymousIdentity", "")),
+                ("802-1x.phase2-auth", derived.get("phase2Auth", "")),
+                ("802-1x.ca-cert", derived.get("caCert", "")),
+                ("802-1x.domain-suffix-match", derived.get("domainSuffixMatch", "")),
+                ("802-1x.system-ca-certs", "yes" if derived.get("systemCaCerts", True) else "no"),
+                ("802-1x.client-cert", derived.get("clientCert", "")),
+                ("802-1x.private-key", derived.get("privateKey", "")),
+            ]
+        )
+    elif security != "none":
         settings.append(("802-11-wireless-security.key-mgmt", security))
     settings.extend(wifi_ipv4_setting_pairs(derived))
 
@@ -1549,11 +1690,21 @@ def apply_wifi(spec: dict) -> dict:
             nm("connection", "delete", profile_name, timeout=20)
         return {**result, "ok": False, "errors": [routes_err], "applied": False}
 
+    if security != "wpa-eap":
+        nm("connection", "modify", profile_name, "remove", "802-1x", timeout=20)
+    secret_lines: list[str] = []
     if security == "none":
         nm("connection", "modify", profile_name, "remove", "802-11-wireless-security", timeout=20)
+    elif security == "wpa-eap":
+        if derived.get("eap") in ("peap", "ttls") and password:
+            secret_lines.append(f"set 802-1x.password {password}")
+        if derived.get("eap") == "tls" and private_key_password:
+            secret_lines.append(f"set 802-1x.private-key-password {private_key_password}")
     elif password:
-        # Write the passphrase over stdin so it never appears in an argv list.
-        script = f"set wifi-sec.psk {password}\nsave\nquit\n"
+        secret_lines.append(f"set wifi-sec.psk {password}")
+    if secret_lines:
+        # Write secrets over stdin so they never appear in an argv list.
+        script = "\n".join(secret_lines + ["save", "quit"]) + "\n"
         edit_cmd = [NMCLI, "connection", "edit", "uuid", uuid] if uuid else [NMCLI, "connection", "edit", profile_name]
         code, edit_out, edit_err = run(edit_cmd, timeout=25, input_text=script)
         edit_failed = code != 0 or any(
@@ -3149,6 +3300,18 @@ def main(argv: list[str] | None = None) -> int:
     p_wifi.add_argument("--security", default="wpa-psk", choices=WIFI_SECURITY)
     p_wifi.add_argument("--password", default="", help="Prefer --password-stdin so the secret stays out of argv")
     p_wifi.add_argument("--password-stdin", dest="password_stdin", action="store_true")
+    p_wifi.add_argument("--eap", default="peap", help="Enterprise EAP method: peap, ttls or tls")
+    p_wifi.add_argument("--identity", default="", help="802.1X identity")
+    p_wifi.add_argument("--anonymous-identity", dest="anonymous_identity", default="")
+    p_wifi.add_argument("--phase2-auth", dest="phase2_auth", default="mschapv2", help="Inner auth for PEAP/TTLS")
+    p_wifi.add_argument("--ca-cert", dest="ca_cert", default="", help="CA certificate path")
+    p_wifi.add_argument("--domain-suffix-match", dest="domain_suffix_match", default="")
+    p_wifi.add_argument("--no-system-ca-certs", dest="system_ca_certs", action="store_false",
+                        help="Do not use the system CA store; requires --ca-cert")
+    p_wifi.add_argument("--client-cert", dest="client_cert", default="", help="Client certificate path for EAP-TLS")
+    p_wifi.add_argument("--private-key", dest="private_key", default="", help="Private key path for EAP-TLS")
+    p_wifi.add_argument("--private-key-password-stdin", dest="private_key_password_stdin", action="store_true",
+                        help="Read the EAP-TLS private key password from stdin")
     p_wifi.add_argument("--hidden", action="store_true", help="The SSID is not broadcast")
     p_wifi.add_argument("--mode", default="dhcp", choices=("dhcp", "static"))
     p_wifi.add_argument("--address", default="", help="Static IPv4 address, with or without /prefix")
@@ -3166,7 +3329,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Update an existing profile without replacing its saved password")
     p_wifi.add_argument("--no-autoconnect", dest="autoconnect", action="store_false")
     p_wifi.add_argument("--dry-run", dest="dry_run", action="store_true")
-    p_wifi.set_defaults(autoconnect=True)
+    p_wifi.set_defaults(autoconnect=True, system_ca_certs=True)
 
     p_wifi_ip = sub.add_parser("wifi-ip", help="Edit IPv4 (DHCP/static) on the active Wi-Fi connection")
     p_wifi_ip.add_argument("--iface", default="", help="Wi-Fi interface (default: connected/first)")
@@ -3267,9 +3430,12 @@ def main(argv: list[str] | None = None) -> int:
             spec = vars(args).copy()
             spec.pop("command", None)
             password_stdin = spec.pop("password_stdin", False)
+            private_key_password_stdin = spec.pop("private_key_password_stdin", False)
             dry_run = spec.pop("dry_run", False)
             if password_stdin:
                 spec["password"] = sys.stdin.readline().rstrip("\r\n")
+            if private_key_password_stdin:
+                spec["private_key_password"] = sys.stdin.readline().rstrip("\r\n")
             if dry_run:
                 result = validate_wifi_spec(spec)
                 result["dryRun"] = True

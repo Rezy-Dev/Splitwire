@@ -115,6 +115,16 @@ Panel {
   property string wifiSsid: ""
   property string wifiSecurity: "wpa-psk"
   property string wifiPassword: ""
+  property string wifiEap: "peap"
+  property string wifiIdentity: ""
+  property string wifiAnonymousIdentity: ""
+  property string wifiPhase2Auth: "mschapv2"
+  property string wifiCaCert: ""
+  property string wifiDomainSuffixMatch: ""
+  property bool wifiSystemCaCerts: true
+  property string wifiClientCert: ""
+  property string wifiPrivateKey: ""
+  property string wifiPrivateKeyPassword: ""
   property bool wifiHidden: false
   property bool wifiStatic: false
   property string wifiAddress: ""
@@ -698,6 +708,7 @@ Panel {
     if (profile.hidden) bits.push(strings.t("wifi.hidden"))
     if (profile.security === "sae") bits.push("WPA3")
     else if (profile.security === "wpa-psk") bits.push("WPA2")
+    else if (profile.security === "wpa-eap") bits.push("WPA-Enterprise")
     else if (profile.security === "none" || profile.security === "") bits.push(strings.t("wifi.open"))
     else bits.push(String(profile.security).toUpperCase())
     if (profile.routes && profile.routes.length > 0) bits.push(strings.t("wifi.profile.routes").arg(profile.routes.length))
@@ -770,6 +781,7 @@ Panel {
 
   function clearWifiSecret() {
     wifiPassword = ""
+    wifiPrivateKeyPassword = ""
     wifiPasswordRevealed = false
     wifiKeepPassword = false
   }
@@ -797,6 +809,15 @@ Panel {
     wifiAddress = ""
     wifiGateway = ""
     wifiDns = ""
+    wifiEap = "peap"
+    wifiIdentity = ""
+    wifiAnonymousIdentity = ""
+    wifiPhase2Auth = "mschapv2"
+    wifiCaCert = ""
+    wifiDomainSuffixMatch = ""
+    wifiSystemCaCerts = true
+    wifiClientCert = ""
+    wifiPrivateKey = ""
   }
 
   function pickWifiNetwork(network) {
@@ -833,9 +854,21 @@ Panel {
     wifiIface = profile.iface || wifiIface
     wifiSsid = profile.ssid || ""
     wifiHidden = profile.hidden === true
-    wifiSecurity = profile.security === "sae" ? "sae" : (profile.security === "none" ? "none" : "wpa-psk")
+    wifiSecurity = profile.security === "sae" ? "sae"
+      : (profile.security === "wpa-eap" ? "wpa-eap"
+        : (profile.security === "none" ? "none" : "wpa-psk"))
+    wifiEap = profile.eap || "peap"
+    wifiIdentity = profile.identity || ""
+    wifiAnonymousIdentity = profile.anonymousIdentity || ""
+    wifiPhase2Auth = profile.phase2Auth || "mschapv2"
+    wifiCaCert = profile.caCert || ""
+    wifiDomainSuffixMatch = profile.domainSuffixMatch || ""
+    wifiSystemCaCerts = profile.systemCaCerts !== false
+    wifiClientCert = profile.clientCert || ""
+    wifiPrivateKey = profile.privateKey || ""
     var savedPassword = String(profile.password || "")
     wifiPassword = savedPassword
+    wifiPrivateKeyPassword = String(profile.privateKeyPassword || "")
     wifiPasswordRevealed = false
     wifiKeepPassword = savedPassword === "" && wifiSecurity !== "none"
     wifiStatic = profile.mode === "static"
@@ -980,6 +1013,19 @@ Panel {
     ]
     if (wifiEditingProfile !== "") args.push("--profile", wifiEditingProfile)
     else if (wifiProfileLabel.trim() !== "") args.push("--name", wifiProfileLabel.trim())
+    if (wifiSecurity === "wpa-eap") {
+      args.push("--eap", wifiEap)
+      if (wifiIdentity.trim() !== "") args.push("--identity", wifiIdentity.trim())
+      if (wifiAnonymousIdentity.trim() !== "") args.push("--anonymous-identity", wifiAnonymousIdentity.trim())
+      if (wifiEap !== "tls") args.push("--phase2-auth", wifiPhase2Auth)
+      if (wifiCaCert.trim() !== "") args.push("--ca-cert", wifiCaCert.trim())
+      if (wifiDomainSuffixMatch.trim() !== "") args.push("--domain-suffix-match", wifiDomainSuffixMatch.trim())
+      if (!wifiSystemCaCerts) args.push("--no-system-ca-certs")
+      if (wifiEap === "tls") {
+        if (wifiClientCert.trim() !== "") args.push("--client-cert", wifiClientCert.trim())
+        if (wifiPrivateKey.trim() !== "") args.push("--private-key", wifiPrivateKey.trim())
+      }
+    }
     if (wifiHidden) args.push("--hidden")
     if (wifiStatic) {
       if (wifiAddress.trim() !== "") args.push("--address", wifiAddress.trim())
@@ -993,8 +1039,21 @@ Panel {
     if (wifiRoutes.trim() !== "") args.push("--routes", wifiRoutes.trim())
     if (wifiNoDefault) args.push("--never-default")
     if (!wifiAutoconnect) args.push("--no-autoconnect")
-    var input
-    if (wifiSecurity !== "none") {
+    var input = ""
+    if (wifiSecurity === "wpa-eap") {
+      if (wifiEap !== "tls") {
+        if (wifiKeepPassword && wifiPassword === "") {
+          args.push("--keep-password")
+        } else {
+          args.push("--password-stdin")
+          input += wifiPassword + "\n"
+        }
+      }
+      if (wifiEap === "tls" && wifiPrivateKeyPassword !== "") {
+        args.push("--private-key-password-stdin")
+        input += wifiPrivateKeyPassword + "\n"
+      }
+    } else if (wifiSecurity !== "none") {
       if (wifiKeepPassword && wifiPassword === "") {
         args.push("--keep-password")
       } else {
@@ -1004,6 +1063,7 @@ Panel {
     }
     var started = wifiApplyHelper.start(args, input)
     wifiPassword = ""
+    wifiPrivateKeyPassword = ""
     if (!started) wifiBusy = false
   }
 
@@ -2886,20 +2946,176 @@ Panel {
               options: [
                 { value: "wpa-psk", label: strings.t("wifi.sec.psk") },
                 { value: "sae", label: strings.t("wifi.sec.sae") },
+                { value: "wpa-eap", label: strings.t("wifi.sec.eap") },
                 { value: "none", label: strings.t("wifi.sec.none") }
               ]
               foreground: Commons.Color.popups.text
               onChanged: function(value) {
                 root.wifiSecurity = value
-                if (value === "none") root.wifiPassword = ""
+                if (value === "none") root.clearWifiSecret()
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.eap")
+              value: root.wifiEap
+              options: [
+                { value: "peap", label: strings.t("wifi.eap.peap") },
+                { value: "ttls", label: strings.t("wifi.eap.ttls") },
+                { value: "tls", label: strings.t("wifi.eap.tls") }
+              ]
+              foreground: Commons.Color.popups.text
+              onChanged: function(value) {
+                root.wifiEap = value
+                if (value === "ttls") root.wifiPhase2Auth = "mschapv2"
+                root.wifiNotice = ""
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              textFormat: Text.PlainText
+              text: strings.t("wifi.hintEap")
+              color: Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.identity")
+              placeholder: strings.t("wifi.placeholder.identity")
+              value: root.wifiIdentity
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiIdentity = text
+                root.wifiNotice = ""
               }
             }
 
             Field {
               Layout.fillWidth: true
-              visible: root.wifiSecurity !== "none"
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap !== "tls"
+              label: strings.t("wifi.anonymousIdentity")
+              placeholder: strings.t("wifi.placeholder.anonymousIdentity")
+              value: root.wifiAnonymousIdentity
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiAnonymousIdentity = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Dropdown {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap !== "tls"
+              label: strings.t("wifi.phase2Auth")
+              value: root.wifiPhase2Auth
+              options: root.wifiEap === "ttls"
+                ? [
+                    { value: "mschapv2", label: "MSCHAPv2" },
+                    { value: "pap", label: "PAP" },
+                    { value: "chap", label: "CHAP" },
+                    { value: "mschap", label: "MSCHAP" }
+                  ]
+                : [
+                    { value: "mschapv2", label: "MSCHAPv2" },
+                    { value: "gtc", label: "GTC" },
+                    { value: "md5", label: "MD5" },
+                    { value: "tls", label: "TLS" }
+                  ]
+              foreground: Commons.Color.popups.text
+              onChanged: function(value) { root.wifiPhase2Auth = value }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.caCert")
+              placeholder: strings.t("wifi.placeholder.caCert")
+              hint: strings.t("wifi.hintCaCert")
+              value: root.wifiCaCert
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiCaCert = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Toggle {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.systemCaCerts")
+              Layout.preferredHeight: Style.space(44)
+              checked: root.wifiSystemCaCerts
+              foreground: Commons.Color.popups.text
+              accent: Commons.Color.accent
+              onClicked: root.wifiSystemCaCerts = !root.wifiSystemCaCerts
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap"
+              label: strings.t("wifi.domainSuffixMatch")
+              placeholder: strings.t("wifi.placeholder.domainSuffixMatch")
+              value: root.wifiDomainSuffixMatch
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiDomainSuffixMatch = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.clientCert")
+              placeholder: strings.t("wifi.placeholder.clientCert")
+              value: root.wifiClientCert
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiClientCert = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.privateKey")
+              placeholder: strings.t("wifi.placeholder.privateKey")
+              value: root.wifiPrivateKey
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiPrivateKey = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls"
+              label: strings.t("wifi.privateKeyPassword")
+              placeholder: strings.t("wifi.placeholder.privateKeyPassword")
+              value: root.wifiPrivateKeyPassword
+              masked: true
+              foreground: Commons.Color.popups.text
+              onEdited: {
+                root.wifiPrivateKeyPassword = text
+                root.wifiNotice = ""
+              }
+            }
+
+            Field {
+              Layout.fillWidth: true
+              visible: root.wifiSecurity !== "none" && !(root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls")
               label: strings.t("wifi.password")
-              placeholder: strings.t("wifi.placeholder.password")
+              placeholder: root.wifiSecurity === "wpa-eap" ? strings.t("wifi.placeholder.eapPassword") : strings.t("wifi.placeholder.password")
               value: root.wifiPassword
               masked: !root.wifiPasswordRevealed
               hint: root.wifiKeepPassword && root.wifiSecurity !== "none" ? strings.t("wifi.hintKeepPassword") : ""
@@ -2913,7 +3129,7 @@ Panel {
 
             Toggle {
               Layout.fillWidth: true
-              visible: root.wifiSecurity !== "none"
+              visible: root.wifiSecurity !== "none" && !(root.wifiSecurity === "wpa-eap" && root.wifiEap === "tls")
               label: root.wifiPasswordRevealed ? strings.t("wifi.hidePassword") : strings.t("wifi.showPassword")
               Layout.preferredHeight: Style.space(44)
               checked: root.wifiPasswordRevealed
