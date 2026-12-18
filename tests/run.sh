@@ -164,6 +164,21 @@ else
 fi
 [ -f "$SPLITWIRE_STATE_DIR/last.json" ] && pass "apply saves a rollback point" || fail "apply saves a rollback point"
 [ -f "$SPLITWIRE_STATE_DIR/profiles.json" ] && pass "apply records the intended mode" || fail "apply records the intended mode"
+STATE_DIR_MODE="$(stat -c %a "$SPLITWIRE_STATE_DIR")"
+[ "$STATE_DIR_MODE" = "700" ] && pass "state directory is private" || fail "state directory is private" "$STATE_DIR_MODE"
+BAD_STATE_PERMS="$(find "$SPLITWIRE_STATE_DIR" -maxdepth 1 -type f ! -perm 0600 -printf '%f:%m ' 2>/dev/null)"
+[ -z "$BAD_STATE_PERMS" ] && pass "state files are private" || fail "state files are private" "$BAD_STATE_PERMS"
+if python3 - "$BIN" <<'PY'
+import runpy, sys
+mod = runpy.run_path(sys.argv[1])
+clean = mod["redact_secrets"]({"password": "x", "nested": {"psk": "y", "ssid": "ok"}, "items": [{"secret": "z"}]})
+assert clean == {"password": "[redacted]", "nested": {"psk": "[redacted]", "ssid": "ok"}, "items": [{"secret": "[redacted]"}]}
+PY
+then
+  pass "helper log redacts secret keys"
+else
+  fail "helper log redacts secret keys"
+fi
 if python3 - "$SPLITWIRE_STATE_DIR/profiles.json" <<'PY'
 import json, sys
 meta = json.load(open(sys.argv[1]))
@@ -423,6 +438,9 @@ assert_log "keep-password skips connection edit" "not any(call[:2] == ['connecti
 OUT="$(printf 'short\n' | "$BIN" wifi-apply --dry-run --ssid hidden-office --password-stdin || true)"
 assert_json "rejects a short wifi password" "not d['ok'] and 'password' in d['errors'][0].lower()"
 
+OUT="$(printf 'good\tpass123\n' | "$BIN" wifi-apply --dry-run --ssid hidden-office --password-stdin || true)"
+assert_json "rejects wifi password control characters" "not d['ok'] and 'control characters' in d['errors'][0]"
+
 OUT="$("$BIN" wifi-apply --dry-run --ssid bad-static --security none --mode static \
   --address 10.0.0.5/24 --gateway 10.0.1.1 || true)"
 assert_json "rejects a wifi gateway outside the subnet" "not d['ok'] and 'outside' in d['errors'][0]"
@@ -438,6 +456,8 @@ assert_log "wifi apply sets the WPA key management" "any(call[:3] == ['connectio
 assert_log "wifi apply keeps the password out of nmcli argv" "not any('hidden-pass' in arg for call in lines for arg in call)"
 assert_log "wifi apply writes the password through connection edit" "any(call[:2] == ['connection', 'edit'] for call in lines)"
 assert_log "wifi apply activates the profile" "any(call[:3] == ['connection', 'up', 'splitwire/hidden-lab'] for call in lines)"
+SECRET_LEAKS="$(grep -RIl 'hidden-pass' "$SPLITWIRE_STATE_DIR" 2>/dev/null || true)"
+[ -z "$SECRET_LEAKS" ] && pass "wifi password is not written to state files" || fail "wifi password is not written to state files" "$SECRET_LEAKS"
 
 reset_log
 OUT="$("$BIN" wifi-revert)"

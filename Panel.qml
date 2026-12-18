@@ -100,7 +100,6 @@ Panel {
   property bool handingOffDns: false
   property bool showDnsIpv6: false
   property bool showEthernetIpv6: false
-  property bool showWifiDetailIpv6: false
   property bool showWifiInfoIpv6: false
 
   // wi-fi
@@ -352,13 +351,6 @@ Panel {
     var device = wifiSelectedDevice
     if (!device || !device.connected) return ""
     var parts = []
-    if (showWifiDetailIpv6) {
-      if (device.ipv6Primary) parts.push(device.ipv6Primary)
-      else if (device.ipv6 && device.ipv6.length > 0) parts.push(device.ipv6[0])
-      if (device.gateway6) parts.push("gw " + device.gateway6)
-      if (device.dns6 && device.dns6.length > 0) parts.push("DNS " + device.dns6.join(", "))
-      return parts.length > 0 ? parts.join(" · ") : strings.t("status.noIpv6")
-    }
     if (device.ipv4 && device.ipv4.length > 0) parts.push(device.ipv4[0])
     if (device.gateway) parts.push("gw " + device.gateway)
     if (device.dns && device.dns.length > 0) parts.push("DNS " + device.dns.join(", "))
@@ -537,13 +529,15 @@ Panel {
       wifiAdvOpen = false
       wifiNotice = ""
       wifiIpNotice = ""
+      clearWifiSecret()
       showDnsIpv6 = false
       showEthernetIpv6 = false
-      showWifiDetailIpv6 = false
       showWifiInfoIpv6 = false
       root.refresh()
       root.refreshWifi()
       focusTimer.restart()
+    } else {
+      clearWifiSecret()
     }
     confirmDown = false
   }
@@ -761,6 +755,7 @@ Panel {
   }
 
   function openWifiPage() {
+    clearWifiSecret()
     page = "wifi"
     wifiFormOpen = false
     wifiAdvOpen = false
@@ -773,7 +768,14 @@ Panel {
     refreshWifi(true)
   }
 
+  function clearWifiSecret() {
+    wifiPassword = ""
+    wifiPasswordRevealed = false
+    wifiKeepPassword = false
+  }
+
   function closeWifiPage() {
+    clearWifiSecret()
     page = "ethernet"
     wifiFormOpen = false
     wifiAdvOpen = false
@@ -781,13 +783,12 @@ Panel {
   }
 
   function resetWifiFormOptions() {
+    clearWifiSecret()
     wifiProfileLabel = ""
     wifiEditingProfile = ""
     wifiLoadedSavedName = ""
     wifiEditingIface = ""
-    wifiPasswordRevealed = false
     wifiAutoconnect = true
-    wifiKeepPassword = false
     wifiRoutes = ""
     wifiDnsSearch = ""
     wifiDnsAll = false
@@ -870,9 +871,9 @@ Panel {
   }
 
   function closeWifiForm() {
+    clearWifiSecret()
     wifiFormOpen = false
     wifiNotice = ""
-    wifiPassword = ""
     flick.contentY = 0
   }
 
@@ -1364,7 +1365,7 @@ Panel {
         root.wifiNoticeError = false
         root.wifiFormOpen = false
         root.wifiAdvOpen = false
-        root.wifiKeepPassword = false
+        root.clearWifiSecret()
         root.flick.contentY = 0
         root.refreshWifi()
         root.refresh(true)
@@ -1396,8 +1397,7 @@ Panel {
           root.wifiFormOpen = false
           root.wifiEditingProfile = ""
           root.wifiLoadedSavedName = ""
-          root.wifiPassword = ""
-          root.wifiKeepPassword = false
+          root.clearWifiSecret()
           root.flick.contentY = 0
         }
         else root.wifiNotice = strings.t("notice.disconnected")
@@ -3095,28 +3095,15 @@ Panel {
                       wrapMode: Text.Wrap
                     }
 
-                    RowLayout {
+                    Text {
                       Layout.fillWidth: true
                       visible: root.wifiDetailText !== ""
-                      spacing: Style.spacing.sm
-
-                      Text {
-                        Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: root.wifiDetailText
-                        color: Commons.Color.muted
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
-                        wrapMode: Text.Wrap
-                      }
-
-                      Ipv4Ipv6Button {
-                        visible: root.wifiConnected && root.wifiHasIpv6
-                        ipv6Shown: root.showWifiDetailIpv6
-                        ipv4Tooltip: "Show IPv4 connection details"
-                        ipv6Tooltip: "Show IPv6 connection details"
-                        onToggled: root.showWifiDetailIpv6 = !root.showWifiDetailIpv6
-                      }
+                      textFormat: Text.PlainText
+                      text: root.wifiDetailText
+                      color: Commons.Color.muted
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.Wrap
                     }
                   }
                 }

@@ -50,6 +50,65 @@ NMCLI = os.environ.get("SPLITWIRE_NMCLI") or shutil.which("nmcli") or "/usr/bin/
 IP = os.environ.get("SPLITWIRE_IP") or shutil.which("ip") or "/usr/bin/ip"
 NO_PROBE = os.environ.get("SPLITWIRE_NO_PROBE") == "1"
 
+_SECRET_KEY_WORDS = ("password", "passphrase", "psk", "secret")
+
+
+def ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def write_private(path: Path, text: str) -> None:
+    """Atomically write a state file readable only by this user."""
+    ensure_state_dir()
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def redact_secrets(value):
+    """Strip secret-looking keys before anything reaches the helper log."""
+    if isinstance(value, dict):
+        clean = {}
+        for key, item in value.items():
+            if any(word in str(key).lower() for word in _SECRET_KEY_WORDS):
+                clean[key] = "[redacted]"
+            else:
+                clean[key] = redact_secrets(item)
+        return clean
+    if isinstance(value, list):
+        return [redact_secrets(item) for item in value]
+    return value
+
+
+def harden_state_permissions() -> None:
+    """Repair permissions left by older builds on any helper invocation."""
+    if not STATE_DIR.exists():
+        return
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+    for path in (LOG_FILE, LAST_FILE, WIFI_LAST_FILE, META_FILE):
+        if path.exists():
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
 
 # --------------------------------------------------------------------------- io
 
@@ -65,12 +124,15 @@ def fail(message: str, code: int = 1) -> int:
 
 def log(entry: dict) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_FILE, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"time": int(time.time()), **entry}, ensure_ascii=False) + "\n")
+        ensure_state_dir()
+        line = json.dumps({"time": int(time.time()), **redact_secrets(entry)}, ensure_ascii=False)
+        fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        os.chmod(LOG_FILE, 0o600)
         if LOG_FILE.stat().st_size > 256 * 1024:
             keep = LOG_FILE.read_text(encoding="utf-8").splitlines()[-500:]
-            LOG_FILE.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            write_private(LOG_FILE, "\n".join(keep) + "\n")
     except OSError:
         pass
 
@@ -392,10 +454,7 @@ def load_meta() -> dict:
 
 def write_meta(meta: dict) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = META_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        os.replace(tmp, META_FILE)
+        write_private(META_FILE, json.dumps(meta, indent=2))
     except OSError:
         pass
 
@@ -694,7 +753,6 @@ def save_wifi_last(
     previous_active: str,
     previous_iface: str,
 ) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     state = {
         "version": VERSION,
         "time": int(time.time()),
@@ -706,9 +764,7 @@ def save_wifi_last(
         "previousActive": previous_active or "",
         "previousIface": previous_iface or "",
     }
-    tmp = WIFI_LAST_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp, WIFI_LAST_FILE)
+    write_private(WIFI_LAST_FILE, json.dumps(state, indent=2))
 
 
 def wifi_rollback_info() -> dict:
@@ -1350,8 +1406,8 @@ def validate_wifi_spec(spec: dict, snap: dict | None = None) -> dict:
         if not password:
             if not (keep_password and existing):
                 errors.append("A Wi-Fi password is required for this security type.")
-        elif "\n" in password or "\r" in password:
-            errors.append("The Wi-Fi password cannot contain newlines.")
+        elif any(ord(char) < 32 or ord(char) == 127 for char in password):
+            errors.append("The Wi-Fi password cannot contain control characters.")
         elif len(password) != len(password.strip()):
             errors.append("The Wi-Fi password cannot start or end with whitespace.")
         elif not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9A-Fa-f]{64}", password)):
@@ -2333,7 +2389,6 @@ def capture_profile(name: str) -> dict | None:
 
 
 def save_last(iface: str, profile_name: str, created: bool, snap: dict, spec: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     device = next((item for item in snap.get("interfaces", []) if item["name"] == iface), None)
     uuid = ""
     previous_meta = None
@@ -2355,9 +2410,7 @@ def save_last(iface: str, profile_name: str, created: bool, snap: dict, spec: di
         "previousDefault": snap.get("default"),
         "spec": spec,
     }
-    tmp = LAST_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    os.replace(tmp, LAST_FILE)
+    write_private(LAST_FILE, json.dumps(state, indent=2))
 
 
 def emit_step(index: int, step: dict, status: str, detail: str | None = None, progress: bool = False) -> None:
@@ -3045,6 +3098,7 @@ def add_spec_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    harden_state_permissions()
     parser = argparse.ArgumentParser(prog="splitwire", description="Dual-network control for NetworkManager.")
     parser.add_argument("--version", action="version", version=f"splitwire {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
