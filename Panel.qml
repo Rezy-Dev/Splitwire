@@ -1683,168 +1683,7 @@ Panel {
 
         PanelSeparator { Layout.fillWidth: true; foreground: Commons.Color.popups.text }
 
-        // -------------------------------------------------------- interfaces
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: Style.spacing.sm
-
-          PanelSectionHeader {
-            Layout.fillWidth: true
-            text: strings.t("section.ethernet")
-            foreground: Commons.Color.popups.text
-          }
-
-          Ipv4Ipv6Button {
-            visible: root.ethernetHasIpv6
-            ipv6Shown: root.showEthernetIpv6
-            ipv4Tooltip: "Show IPv4 addresses"
-            ipv6Tooltip: "Show IPv6 addresses"
-            onToggled: root.showEthernetIpv6 = !root.showEthernetIpv6
-          }
-        }
-
-        Repeater {
-          model: root.interfaces
-
-          delegate: Rectangle {
-            id: ifaceRow
-            readonly property string linkAddress: {
-              if (root.showEthernetIpv6) {
-                return modelData.ipv6Primary || (modelData.ipv6 && modelData.ipv6.length > 0 ? modelData.ipv6[0] : "")
-              }
-              return modelData.ipv4 && modelData.ipv4.length > 0 ? modelData.ipv4[0] : ""
-            }
-            Layout.fillWidth: true
-            implicitHeight: Style.space(44)
-            radius: Style.cornerRadius
-            color: modelData.name === root.selectedIface
-              ? Util.alpha(Commons.Color.accent, 0.10)
-              : (ifaceHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
-            border.width: 1
-            border.color: modelData.name === root.selectedIface
-              ? Util.alpha(Commons.Color.accent, 0.28)
-              : "transparent"
-
-            Behavior on color { ColorAnimation { duration: Style.duration(140) } }
-            Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
-
-            RowLayout {
-              anchors.fill: parent
-              anchors.leftMargin: Style.spacing.controlPaddingX
-              anchors.rightMargin: Style.spacing.controlPaddingX
-              spacing: Style.spacing.md
-
-              Rectangle {
-                width: Style.space(7)
-                height: width
-                radius: width / 2
-                color: modelData.carrier === false
-                  ? Commons.Color.warning
-                  : (modelData.connected ? Commons.Color.accent : Commons.Color.muted)
-                Layout.alignment: Qt.AlignVCenter
-                Behavior on color { ColorAnimation { duration: Style.duration(180) } }
-              }
-
-              ColumnLayout {
-                spacing: 0
-                Layout.fillWidth: true
-                Text {
-                  textFormat: Text.PlainText
-                  text: modelData.name
-                  color: Commons.Color.popups.text
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.body
-                  font.bold: true
-                }
-                Text {
-                  textFormat: Text.PlainText
-                  text: {
-                    var parts = []
-                    parts.push(modelData.carrier === false ? strings.t("state.cable") : (modelData.connected ? strings.t("state.connected") : strings.t("state.disconnected")))
-                    if (modelData.driver) parts.push(modelData.driver)
-                    if (modelData.speed) parts.push(Model.formatSpeed(modelData.speed))
-                    return parts.join(" · ")
-                  }
-                  color: Commons.Color.muted
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
-                  Layout.fillWidth: true
-                }
-              }
-
-              Rectangle {
-                visible: modelData.usbTether === true || modelData.metered === true
-                Layout.alignment: Qt.AlignVCenter
-                implicitWidth: linkBadge.implicitWidth + Style.spacing.sm * 2
-                implicitHeight: Style.space(18)
-                radius: height / 2
-                color: Util.alpha(Commons.Color.warning, 0.12)
-                border.width: 1
-                border.color: Util.alpha(Commons.Color.warning, 0.32)
-
-                Text {
-                  id: linkBadge
-                  anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: {
-                    var labels = []
-                    if (modelData.usbTether === true) labels.push(strings.t("label.usbTether"))
-                    if (modelData.metered === true) labels.push(strings.t("label.metered"))
-                    return labels.join(" · ")
-                  }
-                  color: Commons.Color.warning
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
-              }
-
-              Text {
-                Layout.maximumWidth: Style.space(170)
-                textFormat: Text.PlainText
-                text: ifaceRow.linkAddress !== "" ? ifaceRow.linkAddress : "—"
-                color: ifaceRow.linkAddress !== "" ? Commons.Color.popups.text : Commons.Color.muted
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                elide: Text.ElideRight
-                Layout.alignment: Qt.AlignVCenter
-              }
-            }
-
-            HoverHandler { id: ifaceHover }
-
-            TapHandler {
-              onTapped: {
-                if (root.busy) return
-                if (root.selectedIface !== modelData.name) {
-                  root.selectedIface = modelData.name
-                  root.loadedProfileName = ""
-                  root.formDirty = false
-                  root.confirmDown = false
-                  root.hydrate(true)
-                  root.runCheck()
-                }
-              }
-            }
-          }
-        }
-
-        Text {
-          Layout.fillWidth: true
-          visible: root.interfaces.length === 0
-          textFormat: Text.PlainText
-          text: root.scanFailed && root.scanError !== "" ? root.scanError : strings.t("status.noInterface")
-          color: root.scanFailed ? Commons.Color.urgent : Commons.Color.muted
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-        }
-
         // ---------------------------------------------------------------- wi-fi
-
-        PanelSeparator { Layout.fillWidth: true; foreground: Commons.Color.popups.text }
 
         PanelSectionHeader {
           Layout.fillWidth: true
@@ -2156,13 +1995,174 @@ Panel {
           }
         }
 
-        // ------------------------------------------------------------- form
+        // --------------------------------------------------------- ethernet
 
         PanelSeparator {
           Layout.fillWidth: true
           foreground: Commons.Color.popups.text
           visible: root.phase === "idle"
         }
+
+        // -------------------------------------------------------- interfaces
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.spacing.sm
+
+          PanelSectionHeader {
+            Layout.fillWidth: true
+            text: strings.t("section.ethernet")
+            foreground: Commons.Color.popups.text
+          }
+
+          Ipv4Ipv6Button {
+            visible: root.ethernetHasIpv6
+            ipv6Shown: root.showEthernetIpv6
+            ipv4Tooltip: "Show IPv4 addresses"
+            ipv6Tooltip: "Show IPv6 addresses"
+            onToggled: root.showEthernetIpv6 = !root.showEthernetIpv6
+          }
+        }
+
+        Repeater {
+          model: root.interfaces
+
+          delegate: Rectangle {
+            id: ifaceRow
+            readonly property string linkAddress: {
+              if (root.showEthernetIpv6) {
+                return modelData.ipv6Primary || (modelData.ipv6 && modelData.ipv6.length > 0 ? modelData.ipv6[0] : "")
+              }
+              return modelData.ipv4 && modelData.ipv4.length > 0 ? modelData.ipv4[0] : ""
+            }
+            Layout.fillWidth: true
+            implicitHeight: Style.space(44)
+            radius: Style.cornerRadius
+            color: modelData.name === root.selectedIface
+              ? Util.alpha(Commons.Color.accent, 0.10)
+              : (ifaceHover.hovered ? Util.alpha(Commons.Color.popups.text, 0.05) : "transparent")
+            border.width: 1
+            border.color: modelData.name === root.selectedIface
+              ? Util.alpha(Commons.Color.accent, 0.28)
+              : "transparent"
+
+            Behavior on color { ColorAnimation { duration: Style.duration(140) } }
+            Behavior on border.color { ColorAnimation { duration: Style.duration(140) } }
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.spacing.controlPaddingX
+              anchors.rightMargin: Style.spacing.controlPaddingX
+              spacing: Style.spacing.md
+
+              Rectangle {
+                width: Style.space(7)
+                height: width
+                radius: width / 2
+                color: modelData.carrier === false
+                  ? Commons.Color.warning
+                  : (modelData.connected ? Commons.Color.accent : Commons.Color.muted)
+                Layout.alignment: Qt.AlignVCenter
+                Behavior on color { ColorAnimation { duration: Style.duration(180) } }
+              }
+
+              ColumnLayout {
+                spacing: 0
+                Layout.fillWidth: true
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.name
+                  color: Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: {
+                    var parts = []
+                    parts.push(modelData.carrier === false ? strings.t("state.cable") : (modelData.connected ? strings.t("state.connected") : strings.t("state.disconnected")))
+                    if (modelData.driver) parts.push(modelData.driver)
+                    if (modelData.speed) parts.push(Model.formatSpeed(modelData.speed))
+                    return parts.join(" · ")
+                  }
+                  color: Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  Layout.fillWidth: true
+                }
+              }
+
+              Rectangle {
+                visible: modelData.usbTether === true || modelData.metered === true
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: linkBadge.implicitWidth + Style.spacing.sm * 2
+                implicitHeight: Style.space(18)
+                radius: height / 2
+                color: Util.alpha(Commons.Color.warning, 0.12)
+                border.width: 1
+                border.color: Util.alpha(Commons.Color.warning, 0.32)
+
+                Text {
+                  id: linkBadge
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: {
+                    var labels = []
+                    if (modelData.usbTether === true) labels.push(strings.t("label.usbTether"))
+                    if (modelData.metered === true) labels.push(strings.t("label.metered"))
+                    return labels.join(" · ")
+                  }
+                  color: Commons.Color.warning
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+
+              Text {
+                Layout.maximumWidth: Style.space(170)
+                textFormat: Text.PlainText
+                text: ifaceRow.linkAddress !== "" ? ifaceRow.linkAddress : "—"
+                color: ifaceRow.linkAddress !== "" ? Commons.Color.popups.text : Commons.Color.muted
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+                Layout.alignment: Qt.AlignVCenter
+              }
+            }
+
+            HoverHandler { id: ifaceHover }
+
+            TapHandler {
+              onTapped: {
+                if (root.busy) return
+                if (root.selectedIface !== modelData.name) {
+                  root.selectedIface = modelData.name
+                  root.loadedProfileName = ""
+                  root.formDirty = false
+                  root.confirmDown = false
+                  root.hydrate(true)
+                  root.runCheck()
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.interfaces.length === 0
+          textFormat: Text.PlainText
+          text: root.scanFailed && root.scanError !== "" ? root.scanError : strings.t("status.noInterface")
+          color: root.scanFailed ? Commons.Color.urgent : Commons.Color.muted
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        // ------------------------------------------------------------- form
 
         ColumnLayout {
           Layout.fillWidth: true
