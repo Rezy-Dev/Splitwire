@@ -3126,12 +3126,13 @@ def cmd_doctor(args) -> int:
     defaults = [row for row in snap.get("routes", []) if row["dst"] == "default"]
     if len(defaults) > 1:
         metrics = sorted({row.get("metric") for row in defaults})
+        equal_metrics = len(set(metrics)) != len(metrics)
         add(
             "defaults",
             "Default routes",
-            "ok" if len(set(metrics)) == len(metrics) else "warn",
+            "warn" if equal_metrics else "ok",
             f"{len(defaults)} defaults, metrics {', '.join(str(value) for value in metrics)}",
-            "Equal metrics make the default route selection ambiguous.",
+            "Equal metrics make the default route selection ambiguous." if equal_metrics else "",
         )
     elif defaults:
         row = defaults[0]

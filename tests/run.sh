@@ -545,6 +545,9 @@ OUT="$("$BIN" doctor)"
 assert_json "doctor reports checks" "len(d['checks']) >= 5 and all('status' in c for c in d['checks'])"
 assert_json "doctor finds no error" "d['ok'] is True"
 
+OUT="$(FAKE_TWO_DEFAULTS=1 "$BIN" doctor)"
+assert_json "doctor accepts distinct default metrics" "any(c['id'] == 'defaults' and c['status'] == 'ok' and c['hint'] == '' and '100' in c['detail'] and '600' in c['detail'] for c in d['checks'])"
+
 # ------------------------------------------------------------------- summary
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

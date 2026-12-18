@@ -13,6 +13,8 @@ if args[:3] == ["-4", "route", "show"]:
     ]
     if has_default:
         lines.insert(0, "default via 192.168.1.254 dev wlp0s20f3 proto dhcp src 192.168.1.160 metric 600")
+    if os.environ.get("FAKE_TWO_DEFAULTS") == "1":
+        lines.insert(0, "default via 192.168.45.43 dev enp7s0 proto dhcp src 192.168.45.13 metric 100")
     if os.environ.get("FAKE_APPLIED") == "1":
         lines.append("10.0.0.0/8 via 10.10.10.1 dev enp7s0 proto static metric 700")
         lines.append("10.10.10.0/24 dev enp7s0 proto kernel scope link src 10.10.10.5 metric 700")
