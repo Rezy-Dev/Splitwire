@@ -6,8 +6,10 @@ over as the default route, or it runs isolated with no gateway at all. Static
 and DHCP addressing, DNS, automatic subnet detection, live validation and a
 one-click rollback are stored as NetworkManager profiles, so the setup survives
 a replug and a reboot. Saved profiles switch with one click and can be deleted
-without leaving the panel. Android USB tethering (RNDIS) is detected as an
-Ethernet interface and shown as USB tether / metered.
+without leaving the panel. A dedicated Wi-Fi page handles hidden SSIDs,
+WPA/WPA2/WPA3 Personal and WPA2/WPA3 Enterprise networks, saved Wi-Fi profiles
+and live IPv4/IPv6 link details. Android USB tethering (RNDIS) is detected as
+an Ethernet interface and shown as USB tether / metered.
 
 # Installation
 
@@ -28,6 +30,14 @@ To update later, from the same checkout:
 ```
 
 # Guide
+
+## Main panel layout
+
+Top to bottom, the Ethernet page shows: header, **WI-FI** launcher card,
+fallback banner, saved profiles, **MODE** cards, **ETHERNET** interface selector
+(with IPv4/IPv6 address toggle), then the Ethernet Address/Gateway/Priority/
+Internal/DNS/Profile form, Apply/Restore actions, and the **ACTIVE ROUTING**
+footer. The footer DNS row shows IPv4 by default with an IPv6 toggle.
 
 ## The four modes
 
@@ -194,11 +204,11 @@ the same width, card size and scroll behaviour; the back button returns.
 
 The Wi-Fi page has these parts:
 
-- **Current connection** — active SSID, address, gateway, DNS and DHCP/static
-  mode with an IPv4/IPv6 detail toggle, plus **Advanced settings** for the full
-  live link details (SSID, BSSID, channel, band/frequency, signal, security,
-  rate, interface/MAC, profile, IP, gateway, DNS, addressing) with its own
-  IPv4/IPv6 toggle, an IPv4 editor, and a guarded **Disconnect**.
+- **Current connection** — active SSID, IPv4 address, gateway, DNS and
+  DHCP/static mode, plus **Advanced settings** for the full live link details
+  (SSID, BSSID, channel, band/frequency, signal, security, rate,
+  interface/MAC, profile, IP, gateway, DNS, addressing) with an IPv4/IPv6
+  toggle, an IPv4 editor, and a guarded **Disconnect**.
 - **Available networks** — every other scanned network, including hidden
   access points (shown as **Hidden network** with their BSSID), sorted by
   signal with the connected network kept out of the list because it already
@@ -224,6 +234,9 @@ The connect form accepts SSID, hidden mode, security and a passphrase:
 | **WPA2/WPA3 Enterprise (802.1X)** | PEAP, TTLS or EAP-TLS with identity, CA/domain verification and optional client certificate |
 | **Open (no password)** | Captive portals and open networks |
 
+WEP and OWE (Enhanced Open) are not exposed in the Splitwire form yet; manage
+those legacy/opportunistic networks with NetworkManager or Omarchy tools for now.
+
 Enterprise connections also work for hidden SSIDs. The form supports:
 
 - **PEAP** and **TTLS** with identity, optional anonymous identity, phase 2 auth and 802.1X password.
@@ -242,9 +255,9 @@ address rules as the ethernet form apply.
 
 Connecting creates or updates a NetworkManager profile named
 `splitwire/<label>` (the SSID unless you give another label), keeps it
-autoconnect-priority 50, and activates it. Passwords are passed via stdin to
-the helper and through `nmcli connection edit` stdin, so they never appear in
-a process command line.
+autoconnect-priority 50, and activates it. Passwords and private-key passwords
+are passed via stdin to the helper and through `nmcli connection edit` stdin,
+so they never appear in a process command line or state log.
 
 ```bash
 ./bin/splitwire wifi-scan

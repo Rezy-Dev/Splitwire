@@ -6,7 +6,7 @@
   "author": "Rezy Dev",
   "license": "MIT",
   "homepage": "https://github.com/Rezy-Dev/Splitwire",
-  "description": "Dual-network control from the Omarchy bar: Wi-Fi keeps the internet while the ethernet cable carries internal routes, with static, DHCP and isolated modes, plus hidden Wi-Fi and Wi-Fi static IP settings.",
+  "description": "Dual-network control from the Omarchy bar: Wi-Fi and Ethernet split routing, static/DHCP addressing, DNS, hidden and WPA-Enterprise Wi-Fi, saved profiles, live IPv4/IPv6 details and one-click rollback.",
   "kinds": [
     "bar-widget"
   ],
@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Splitwire",
-    "description": "Configure an ethernet port for field work: split routing, static or DHCP, DNS, and a one-click rollback. Built on NetworkManager profiles so the setup survives replugs and reboots.",
+    "description": "Control an Ethernet port and Wi-Fi from the Omarchy bar: split routing, static/DHCP, DNS, hidden and enterprise Wi-Fi, saved profiles, live validation and rollback.",
     "category": "Network",
     "aliases": [
       "ethernet",
@@ -31,7 +31,15 @@
       "internal",
       "wifi",
       "hidden wifi",
-      "wireless"
+      "wireless",
+      "enterprise wifi",
+      "wpa2 enterprise",
+      "wpa3 enterprise",
+      "802.1x",
+      "ipv6",
+      "usb tether",
+      "metered",
+      "saved wifi"
     ],
     "allowMultiple": false,
     "defaultSection": "right",

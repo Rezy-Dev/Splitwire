@@ -125,7 +125,7 @@
   "wifi.hiddenHint": "No SSID broadcast · BSSID %1",
   "wifi.scanError": "Wi-Fi scan failed: %1",
   "wifi.pageTitle": "Wi-Fi",
-  "wifi.pageTagline": "Networks, hidden SSIDs & IPv4",
+  "wifi.pageTagline": "Networks, hidden SSIDs & security",
   "wifi.back": "Back to panel",
   "wifi.form.title": "Connect to %1",
   "wifi.form.settingsTitle": "Settings · %1",
