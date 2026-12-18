@@ -2488,19 +2488,23 @@ Panel {
           visible: root.phase === "idle"
 
           Text {
+            id: validationIcon
             textFormat: Text.PlainText
             text: root.validationGlyph
             color: root.validationColor
             font.family: Style.font.family
             font.pixelSize: Style.font.bodySmall
             Layout.alignment: Qt.AlignTop
+            rotation: 0
 
-            RotationAnimator on rotation {
+            RotationAnimator {
+              target: validationIcon
               from: 0
               to: 360
               duration: 900
               loops: Animation.Infinite
               running: root.checking
+              onRunningChanged: if (!running) validationIcon.rotation = 0
             }
 
             Behavior on color { ColorAnimation { duration: Style.duration(160) } }
