@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Splitwire Desktop</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient ambient-one" aria-hidden="true"></div>
+  <div class="ambient ambient-two" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M7 10h8a4 4 0 0 1 4 4v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <path d="M7 22h6a5 5 0 0 0 5-5v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".65"/>
+            <circle cx="20" cy="22" r="3" fill="currentColor"/>
+            <circle cx="7" cy="10" r="2.5" fill="currentColor"/>
+            <circle cx="7" cy="22" r="2.5" fill="currentColor" opacity=".65"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>Splitwire</h1>
+            <span class="brand-edition">Desktop</span>
+          </div>
+          <p>Dual-link routing · one clear control plane</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-cluster" aria-label="Runtime status">
+          <span id="platform-badge" class="chip chip-accent"><span class="chip-dot"></span>loading…</span>
+          <span id="provider-badge" class="chip">provider</span>
+        </div>
+        <button id="refresh-btn" class="btn btn-icon" type="button" title="Refresh live snapshot" aria-label="Refresh live snapshot">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M16.6 3.7v3.9h-3.9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <section class="card topology-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">Topology</span>
+              <h2>Network links</h2>
+            </div>
+            <span id="read-only-badge" class="chip chip-warn">scaffold</span>
+          </div>
+
+          <div id="links-list" class="link-list"></div>
+          <p id="scaffold-note" class="support-note"></p>
+        </section>
+
+        <section class="card default-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">Default path</span>
+              <h2>0.0.0.0/0</h2>
+            </div>
+            <span class="micro-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none"><path d="M3 10h14M11 5l5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+          </div>
+          <div id="default-path" class="segmented"></div>
+          <p id="default-hint" class="support-note"></p>
+        </section>
+
+        <section class="card capabilities-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">Provider</span>
+              <h2>Capabilities</h2>
+            </div>
+          </div>
+          <div id="capabilities" class="cap-list"></div>
+        </section>
+
+        <div class="trust-note">
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 2.8 4 5.2v4.3c0 3.7 2.5 6.4 6 7.7 3.5-1.3 6-4 6-7.7V5.2L10 2.8Z" stroke="currentColor" stroke-width="1.4"/>
+            <path d="m7.6 10 1.6 1.6 3.2-3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Local-only IPC · no network listener · dry-run preview</span>
+        </div>
+      </aside>
+
+      <section class="main-column">
+        <section class="card rules-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">Flow rules</span>
+              <h2>Destination overrides</h2>
+            </div>
+            <span class="chip chip-muted">longest prefix wins</span>
+          </div>
+
+          <div id="rules-list" class="rules-list"></div>
+
+          <form id="add-rule-form" class="add-rule" autocomplete="off">
+            <label class="input-wrap input-destination">
+              <span>Destination</span>
+              <input id="rule-destination" type="text" placeholder="10.20.5.9 or 10.20.0.0/16">
+            </label>
+            <label class="input-wrap">
+              <span>Send over</span>
+              <select id="rule-link">
+                <option value="ethernet">Ethernet</option>
+                <option value="wifi">Wi-Fi</option>
+              </select>
+            </label>
+            <label class="input-wrap">
+              <span>Gateway</span>
+              <input id="rule-gateway" type="text" placeholder="direct / auto / IP" value="direct">
+            </label>
+            <button class="btn btn-primary add-btn" type="submit">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+              <span>Add rule</span>
+            </button>
+          </form>
+
+          <div id="warnings" class="warnings hidden"></div>
+        </section>
+
+        <section class="split-grid">
+          <div class="card preview-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Route preview</span>
+                <h2>Test a target</h2>
+              </div>
+              <span class="micro-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.5"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+            </div>
+            <div class="preview-row">
+              <input id="preview-target" type="text" value="10.20.5.9" placeholder="Destination IPv4" aria-label="Destination IPv4">
+              <button id="preview-btn" class="btn btn-secondary" type="button">Test</button>
+            </div>
+            <div class="quick-targets" aria-label="Example targets">
+              <button type="button" data-target="10.20.5.9">10.20.5.9</button>
+              <button type="button" data-target="10.10.0.50">10.10.0.50</button>
+              <button type="button" data-target="203.0.113.10">203.0.113.10</button>
+              <button type="button" data-target="1.1.1.1">1.1.1.1</button>
+            </div>
+            <pre id="preview-result" class="result">Enter a target and press Test.</pre>
+          </div>
+
+          <div class="card plan-card">
+            <div class="card-head">
+              <div>
+                <span class="eyebrow">Provider plan</span>
+                <h2>Dry-run preview</h2>
+              </div>
+              <span class="micro-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none"><path d="M4 5.5h12M4 10h8M4 14.5h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              </span>
+            </div>
+            <div id="notice" class="notice hidden"></div>
+            <div id="plan-steps" class="plan-steps"></div>
+            <pre id="plan-commands" class="result result-code hidden"></pre>
+          </div>
+        </section>
+
+        <section class="card actions-card">
+          <div class="actions-copy">
+            <span class="eyebrow">Next step</span>
+            <p id="actions-hint">Validate the rules and preview the provider plan. Apply and rollback stay disabled in this read-only scaffold.</p>
+          </div>
+          <div class="actions">
+            <button id="plan-btn" class="btn btn-primary" type="button">
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m6 4 10 6-10 6V4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+              <span>Dry-run plan</span>
+            </button>
+            <button id="apply-btn" class="btn btn-ghost" type="button" disabled title="Scaffold: provider apply is not implemented yet">Apply <span class="soon">next milestone</span></button>
+            <button id="rollback-btn" class="btn btn-danger-ghost" type="button" disabled title="Scaffold: provider rollback is not implemented yet">Rollback</button>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="main.js"></script>
+</body>
+</html>
